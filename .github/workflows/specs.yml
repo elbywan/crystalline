@@ -13,7 +13,7 @@ jobs:
       - name: Download source
         uses: actions/checkout@v6.0.2
       - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1.9.2
+        uses: crystal-lang/install-crystal@v1.9.5
       - name: Install dependencies
         run: shards install --ignore-crystal-version
       - name: Run tests
