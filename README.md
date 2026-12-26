@@ -60,7 +60,7 @@ Building from source does take a long time._
 
 | Crystal   | Crystalline |
 | --------- | ----------- |
-| **1.21**  | **0.20**    |
+| **1.22**  | **0.22**    |
 
 ### Pre-built binaries
 
@@ -120,10 +120,8 @@ Then:
 shards build crystalline --release --no-debug --progress
 ```
 
-On Crystal 1.21+ the execution-contexts runtime is used by default and
-compilations run on a dedicated context, keeping the server responsive while
-building. On older versions, add `-Dpreview_mt` to build the legacy
-multithreaded runtime instead.
+Crystalline uses the execution-contexts runtime by default, so compilations
+run on a dedicated context, keeping the server responsive while building.
 
 #### Global install
 
@@ -339,8 +337,8 @@ crystalline:
     - execution_context
 ```
 
-On Crystal 1.21+ the execution-contexts runtime is the default; `preview_mt`
-selects the legacy multithreaded runtime on older versions.
+The execution-contexts runtime is the default; `preview_mt` selects the
+legacy multithreaded runtime.
 
 ## Features
 
