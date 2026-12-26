@@ -15,7 +15,7 @@ module Crystalline
       indexes = [] of Crystalline::Lightweight::Index
       files.each do |file|
         next unless File.file?(file)
-        if index = Crystalline::Lightweight::Index.from_source(File.read(file), file)
+        if index = Crystalline::Lightweight::Index.from_source(File.read(file), file, follow_requires: false)
           indexes << index
         end
       end

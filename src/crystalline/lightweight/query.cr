@@ -32,14 +32,65 @@ module Crystalline::Lightweight
     # the def's source location): cursor-independent, so repeated
     # requests on the same buffer skip the whole call-site scan.
     @untyped_arg_types : Hash(String, Hash(String, Array(String)))? = nil
+    @overlay_origins_cache : Set(String)? = nil
 
-    def initialize(@index : Index, @summary : Summary? = nil, @overlay : Index? = nil, @secondary : Index? = nil)
+    def initialize(@index : Index, @summary : Summary? = nil, @overlay : Index? = nil, @secondary : Index? = nil, @current_path : String? = nil)
+    end
+
+    # Files whose declarations are carried by the dirty-buffer overlay.
+    # Only declarations actually present in the overlay count: source_path
+    # merely names the requesting document for file-local visibility.
+    private def overlay_origins : Set(String)
+      @overlay_origins_cache ||= begin
+        files = Set(String).new
+        if overlay = @overlay
+          overlay.types.each_value do |type|
+            origins_for_type(type, files)
+            type.methods.each { |method| add_origin_file(files, method_origin_file(method)) }
+          end
+          overlay.top_level_methods.each { |method| add_origin_file(files, method_origin_file(method)) }
+          overlay.macros.each { |macro_info| add_origin_file(files, macro_info.origin || location_filename(macro_info.location)) }
+        end
+        files
+      end
+    end
+
+    private def origins_for_type(type : TypeInfo, files : Set(String))
+      add_origin_file(files, type.origin || location_filename(type.location))
+    end
+
+    private def location_filename(location : Crystal::Location?) : String?
+      return unless location
+      filename = location.filename
+      filename ? filename.to_s : nil
+    end
+
+    private def method_origin_file(method : MethodInfo) : String?
+      method.origin || location_filename(method.location)
+    end
+
+    private def add_origin_file(files : Set(String), filename : String?)
+      return unless filename && !filename.empty?
+      files << File.expand_path(filename)
+    end
+
+    private def overlay_origin?(filename : String?) : Bool
+      return false unless filename && !filename.empty?
+      overlay_origins.includes?(File.expand_path(filename))
+    end
+
+    private def overlay_method?(method : MethodInfo) : Bool
+      overlay_origin?(method_origin_file(method))
+    end
+
+    private def overlay_type?(type : TypeInfo) : Bool
+      overlay_origin?(type.origin || location_filename(type.location))
     end
 
     # The source file currently being queried: overlay indexes are built
     # for the open document, project indexes have no single source path.
     def current_source_path : String?
-      @overlay.try(&.source_path) || @index.source_path
+      @current_path || @overlay.try(&.source_path) || @index.source_path
     end
 
     def macros_named(name : String) : Array(MacroInfo)
@@ -60,23 +111,45 @@ module Crystalline::Lightweight
       result
     end
 
-    # A query scoped to one source file (plus its own requires), used to
-    # evaluate an untyped method body in the file-local context where it
-    # was declared (file-private declarations included).
+    # The dirty-buffer text for *file_path* when an overlay carries it,
+    # falling back to disk in the caller.
+    def source_text_for(file_path : String) : String?
+      path = File.expand_path(file_path)
+      if overlay = @overlay
+        if source = overlay.source_texts[path]?
+          return source
+        end
+      end
+      nil
+    end
+
+    # A query scoped to one source file, used to evaluate an untyped method
+    # body in the file-local context where it was declared (file-private
+    # declarations included).
     def scoped_for_file(file_path : String) : Query?
       return self if (current = current_source_path) && File.expand_path(current) == File.expand_path(file_path)
-      return unless File.file?(file_path)
-      source = File.read(file_path)
-      scoped_index = Index.from_source(source, file_path) || return
-      base_index = if overlay = @overlay
-                     merged = Index.merge([scoped_index, overlay])
-                     merged.source_path = scoped_index.source_path
-                     merged
-                   else
-                     scoped_index
-                   end
-      secondary_index = @secondary || @index
-      Query.new(base_index, summary: @summary, secondary: secondary_index)
+      source = source_text_for(file_path) || (File.file?(file_path) ? File.read(file_path) : nil)
+      return unless source
+      expanded = File.expand_path(file_path)
+      overlay = if existing = @overlay
+                  if existing.source_texts.has_key?(expanded)
+                    existing
+                  elsif scoped_index = Index.from_source(source, file_path, follow_requires: false)
+                    scoped_index.source_texts[expanded] = source
+                    # Put the evaluated file first so its private types win
+                    # over same-named private declarations in other files.
+                    Index.merge([scoped_index, existing])
+                  else
+                    existing
+                  end
+                else
+                  Index.from_source(source, file_path, follow_requires: false).try do |scoped_index|
+                    scoped_index.source_texts[expanded] = source
+                    scoped_index
+                  end
+                end
+      return unless overlay
+      Query.new(@index, summary: @summary, secondary: @secondary, overlay: overlay, current_path: file_path)
     rescue
       nil
     end
@@ -370,9 +443,14 @@ module Crystalline::Lightweight
         end
       end
       if overlay_methods = @overlay.try(&.top_level_methods)
-        overlay_methods.each do |method|
-          next if methods.any? { |existing| Index.same_method?(existing, method) }
-          methods << method
+        if overlay_origins.empty?
+          overlay_methods.each do |method|
+            next if methods.any? { |existing| Index.same_method?(existing, method) }
+            methods << method
+          end
+        else
+          methods.reject! { |method| overlay_method?(method) }
+          methods.concat(overlay_methods)
         end
       end
       methods
@@ -574,31 +652,44 @@ module Crystalline::Lightweight
       # user edited the definition), otherwise the indexed method is kept.
       if overlay_type = @overlay.try(&.types[type_name]?)
         overlay_methods = select_methods(overlay_type.methods, overlay_type, class_method, include_macros)
-        type_known_in_base = @index.types.has_key?(type_name) || @secondary.try(&.types.has_key?(type_name)) == true
-        filtered_overlay = overlay_methods.select { |method| method.class_method == class_method && (include_macros || !method.macro) }
-        has_reopened = filtered_overlay.any? do |method|
-          filtered_overlay.count { |other| Index.same_method?(method, other) } > 1
-        end
-        if has_reopened
-          filtered_overlay.each do |method|
-            methods.reject! { |existing| Index.same_method?(existing, method) }
-          end
-          methods.concat(filtered_overlay)
-        elsif type_known_in_base
-          filtered_overlay.each do |method|
-            if existing_index = methods.index { |existing| Index.same_method?(existing, method) }
-              existing = methods[existing_index]
-              methods[existing_index] = method if existing.location != method.location
-            else
-              methods << method
-            end
+        if !overlay_origins.empty?
+          # Declarations from dirty files are authoritative: drop the old
+          # indexed definitions from those files (including methods deleted
+          # by the edit) and use the overlay's definitions instead.
+          methods.reject! { |method| overlay_method?(method) }
+          methods.concat(overlay_methods)
+          base_type = @index.types[type_name]? || @secondary.try(&.types[type_name]?)
+          if base_type && overlay_type?(base_type)
+            parent_types = overlay_type.parent_types.dup
+          else
+            parent_types.concat(overlay_type.parent_types)
           end
         else
-          # A source-only type may define the same signature more than once
-          # (reopened classes, `previous_def`): preserve all definitions.
-          methods.concat(filtered_overlay)
+          type_known_in_base = @index.types.has_key?(type_name) || @secondary.try(&.types.has_key?(type_name)) == true
+          has_reopened = overlay_methods.any? do |method|
+            overlay_methods.count { |other| Index.same_method?(method, other) } > 1
+          end
+          if has_reopened
+            overlay_methods.each do |method|
+              methods.reject! { |existing| Index.same_method?(existing, method) }
+            end
+            methods.concat(overlay_methods)
+          elsif type_known_in_base
+            overlay_methods.each do |method|
+              if existing_index = methods.index { |existing| Index.same_method?(existing, method) }
+                existing = methods[existing_index]
+                methods[existing_index] = method if existing.location != method.location
+              else
+                methods << method
+              end
+            end
+          else
+            # A source-only type may define the same signature more than once
+            # (reopened classes, `previous_def`): preserve all definitions.
+            methods.concat(overlay_methods)
+          end
+          parent_types.concat(overlay_type.parent_types)
         end
-        parent_types.concat(overlay_type.parent_types)
       end
 
       parent_types.uniq!

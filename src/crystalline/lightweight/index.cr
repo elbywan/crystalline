@@ -87,6 +87,9 @@ module Crystalline::Lightweight
     getter macros = [] of MacroInfo
     property source_path : String? = nil
     property current_origin : String? = nil
+    # Dirty-buffer source snapshots used to evaluate cross-file method
+    # bodies without touching the stale on-disk copy.
+    getter source_texts = {} of String => String
     @current_visibility : String? = nil
     @macro_expansion_guard : Set(String)? = nil
     # Word-list constants (`COLORS = %w(...)`) that `{% for name in COLORS %}`
@@ -100,6 +103,7 @@ module Crystalline::Lightweight
     def self.merge(indexes : Array(Index)) : Index
       merged = Index.new
       indexes.each do |index|
+        index.source_texts.each { |path, source| merged.source_texts[path] = source }
         index.types.each do |name, type|
           if existing = merged.types[name]?
             # Same-named private declarations in different files are

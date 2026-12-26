@@ -839,4 +839,14 @@ describe Crystalline::Lightweight::Inference do
     inference.types_for("address").should eq(["Pointer(Int32)"])
     inference.types_for("pointed").should eq(["Int32"])
   end
+
+  it "infers parenthesized assignment expressions left to right" do
+    inference = infer_syntax_types <<-CRYSTAL
+      amount = 1
+      result = (display = amount.to_s; display)
+      probe
+      CRYSTAL
+
+    inference.types_for("result").should eq(["String"])
+  end
 end
