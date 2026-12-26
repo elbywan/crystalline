@@ -507,10 +507,16 @@ module Crystalline::Lightweight
         end
       when Crystal::ClassDef, Crystal::ModuleDef, Crystal::LibDef, Crystal::CStructOrUnionDef
         return enclosing_scope(node.body, line)
-      when Crystal::Def, Crystal::Block, Crystal::ProcLiteral
+      when Crystal::Def, Crystal::Block
         if span_contains_line?(node, line)
-          body = node.is_a?(Crystal::ProcLiteral) ? node.def.body : node.body
-          if found = enclosing_scope(body, line)
+          if found = enclosing_scope(node.body, line)
+            return found
+          end
+          return node
+        end
+      when Crystal::ProcLiteral
+        if span_contains_line?(node, line)
+          if found = enclosing_scope(node.def.body, line)
             return found
           end
           return node
