@@ -3,6 +3,7 @@ require "compiler/crystal/syntax"
 require "../position_utils"
 require "./query"
 require "./resolver"
+require "./inference"
 
 module Crystalline::Lightweight
   # Signature help: finds the call whose arguments the cursor sits in and
@@ -55,8 +56,11 @@ module Crystalline::Lightweight
       return unless line
 
       cursor = @line_starts[@line_number] + PositionUtils.utf16_to_char_index(line, @column_number)
-      return if masked?(cursor)
-
+      if masked?(cursor)
+        char_index = PositionUtils.utf16_to_char_index(line, @column_number)
+        current_char = line[char_index]?
+        return unless current_char == '"' || current_char == '\''
+      end
       open_offset = unclosed_paren_offset(cursor)
       return unless open_offset
 
@@ -65,6 +69,7 @@ module Crystalline::Lightweight
 
       methods = resolve_candidates(target, query)
       return if methods.empty?
+      methods = filter_candidates_by_call(methods, target, query)
 
       signatures = methods.map { |method| signature_information(method) }
       counts = signatures.map { |signature| signature.parameters.try(&.size) || 0 }
@@ -81,6 +86,47 @@ module Crystalline::Lightweight
     # one; when none can (more commas than any overload declares), the
     # largest one is kept with its last parameter active, so the reported
     # parameter always indexes `signatures[active_signature].parameters`.
+    class CallFinder < Crystal::Visitor
+      getter best : Crystal::Call? = nil
+
+      def initialize(@name : String, @line : Int32)
+      end
+
+      def visit(node : Crystal::Call)
+        if node.name == @name && (loc = node.name_location)
+          if loc.line_number - 1 == @line
+            @best = node
+          end
+        end
+        true
+      end
+
+      def visit(node : Crystal::ASTNode)
+        true
+      end
+    end
+
+    private def filter_candidates_by_call(methods : Array(MethodInfo), target : Target, query : Query) : Array(MethodInfo)
+      return methods if methods.size <= 1
+      return methods if target.receiver.empty? && !target.name.in?("new")
+      ast = begin
+        Crystal::Parser.new(@source).parse
+      rescue Crystal::SyntaxException
+        nil
+      end
+      return methods unless ast
+      finder = CallFinder.new(target.name, target.line_index)
+      ast.accept(finder)
+      call = finder.best
+      return methods unless call
+      line = @lines[@line_number]? || ""
+      char_column = PositionUtils.utf16_to_char_index(line, @column_number)
+      inference = Inference.for(@source, @line_number + 1, char_column + 1, query)
+      return methods unless inference
+      selected = inference.select_methods_for_call(methods, call)
+      selected.empty? ? methods : selected
+    end
+
     private def active_entry(counts : Array(Int32), commas : Int32) : {Int32, Int32?}
       if index = counts.index { |count| count > commas }
         {index, counts[index].zero? ? nil : commas}
@@ -223,6 +269,9 @@ module Crystalline::Lightweight
         str << '('
         printed = false
         method.args.each do |arg|
+          # A bare `*` marker only introduces named-only arguments and is
+          # not an addressable parameter.
+          next if arg.splat && arg.name.empty?
           str << ", " if printed
           printed = true
           str << '*' if arg.splat
@@ -246,6 +295,10 @@ module Crystalline::Lightweight
 
     private def parameter_information(str : String::Builder, arg : ArgInfo) : LSP::ParameterInformation
       start = str.bytesize
+      external = arg.external_name
+      if external && !external.empty? && external != arg.name
+        str << external << ' '
+      end
       str << arg.name
       str << " : " << arg.restriction if arg.restriction
       LSP::ParameterInformation.new(label: {start, str.bytesize}, documentation: nil)

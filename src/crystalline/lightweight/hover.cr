@@ -2,6 +2,7 @@ require "lsp/server"
 require "../source_mask"
 require "./query"
 require "./resolver"
+require "./inference"
 
 module Crystalline::Lightweight
   class Hover
@@ -18,6 +19,33 @@ module Crystalline::Lightweight
     def self.hover_and_reason(source : String, line_number : Int32, column_number : Int32, query : Query) : {LSP::Hover?, String}
       new(source, line_number, column_number, query).hover_or_reason
     end
+
+    class CallFinder < Crystal::Visitor
+      getter best : Crystal::Call? = nil
+
+      def initialize(@line : Int32, @start_col : Int32, @end_col : Int32)
+      end
+
+      def visit(node : Crystal::Call)
+        if loc = node.name_location || node.location
+          if loc.line_number - 1 == @line
+            column = loc.column_number - 1
+            size = node.name_size
+            if column < @end_col && column + size > @start_col
+              @best = node
+            end
+          end
+        end
+        true
+      end
+
+      def visit(node : Crystal::ASTNode)
+        true
+      end
+    end
+
+    @inference : Inference? = nil
+    @inference_built = false
 
     def initialize(@source : String, @line_number : Int32, @column_number : Int32, @query : Query)
     end
@@ -73,13 +101,87 @@ module Crystalline::Lightweight
       end
 
       if Resolver.local_name?(token)
+        local_hover = hover_for_local(token)
+        if local_hover
+          return {local_hover, "resolved"}
+        end
+        if call = find_call_at(start_index, end_index)
+          if call_hover = hover_for_call(token, call, start_index)
+            return {call_hover, "resolved"}
+          end
+        end
         # A bare name may be a self-call (e.g. a `getter!` used without an
         # explicit receiver): resolve it as a method on the enclosing type.
-        hover = hover_for_local(token) || hover_for_method("self", token, start_index) || hover_for_top_level_method(token)
+        hover = hover_for_method("self", token, start_index) || hover_for_top_level_method(token)
         return {hover, hover ? "resolved" : "could not infer local or top-level method '#{token}'"}
       end
 
       {nil, "unsupported hover token '#{token}'"}
+    end
+
+    private def find_call_at(start_index : Int32, end_index : Int32) : Crystal::Call?
+      ast = begin
+        Crystal::Parser.new(@source).parse
+      rescue Crystal::SyntaxException
+        nil
+      end
+      return unless ast
+      finder = CallFinder.new(@line_number, start_index, end_index)
+      ast.accept(finder)
+      finder.best
+    end
+
+    private def inference_at(char_column : Int32) : Inference?
+      return @inference if @inference_built
+      @inference_built = true
+      @inference = Inference.for(@source, @line_number + 1, char_column + 1, @query)
+    end
+
+    private def hover_for_call(token : String, call : Crystal::Call, start_index : Int32) : LSP::Hover?
+      line = @source.lines(chomp: false)[@line_number]? || ""
+      char_column = Resolver.normalized_column(line, @column_number) || start_index
+      inference = inference_at(char_column)
+      candidates = @query.top_level_methods.select { |method| method.name == token && @query.visible_from_file?(method) }
+      if inference
+        if self_types = inference.self_types[0]?
+          unless self_types.empty?
+            candidates = @query.methods_for(self_types.first, class_method: inference.class_method_context?).select(&.name.==(token)) if candidates.empty?
+          end
+        end
+      end
+      return if candidates.empty?
+      selected = inference ? inference.select_methods_for_call(candidates, call) : candidates
+      return if selected.empty?
+      signatures = selected.map do |method|
+        return_types = inference.try { |inf| inf.return_types_for_call(method, call) } || [] of String
+        return_type = return_types.empty? ? method.return_type : return_types.join(" | ")
+        format_method_with_return(method, return_type, include_owner: true)
+      end
+      build_hover(signatures, selected.compact_map(&.doc).first?)
+    end
+
+    private def format_method_with_return(method : MethodInfo, return_type : String?, *, include_owner = false) : String
+      args = method.args.compact_map do |arg|
+        next if arg.splat && arg.name.empty?
+        external = arg.external_name
+        name = if external && !external.empty? && external != arg.name
+                 "#{external} #{arg.name}"
+               else
+                 arg.name
+               end
+        restriction = arg.restriction
+        restriction ? "#{name} : #{restriction}" : name
+      end.join(", ")
+
+      String.build do |str|
+        if include_owner
+          str << method.owner
+          str << (method.class_method ? "." : "#")
+        end
+        str << method.name
+        str << "(#{args})"
+        str << " : #{return_type}" if return_type && !return_type.empty?
+      end
     end
 
     # Compiler-intrinsic predicates lexed as token keywords (`nil?`,

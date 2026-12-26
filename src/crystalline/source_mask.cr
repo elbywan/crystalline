@@ -29,7 +29,7 @@ module Crystalline
           if line.strip == terminator
             @heredoc_terminators.delete_at(0)
           else
-            (@ranges[line_index] ||= [] of Range(Int32, Int32)) << (0...line.size)
+            mask_heredoc_line(line, line_index)
             next
           end
         end
@@ -37,6 +37,31 @@ module Crystalline
         mask_line(line, line_index)
         detect_heredoc(line)
       end
+    end
+
+    # Heredoc bodies are string content except for `#{...}` interpolation
+    # regions, which are code.
+    private def mask_heredoc_line(line : String, line_index : Int32)
+      ranges = [] of Range(Int32, Int32)
+      start = 0
+      index = 0
+      while index < line.size
+        if line[index] == '#' && line[index + 1]? == '{'
+          ranges << (start...index) if start < index
+          index += 2
+          depth = 1
+          while index < line.size && depth > 0
+            depth += 1 if line[index] == '{'
+            depth -= 1 if line[index] == '}'
+            index += 1
+          end
+          start = index
+        else
+          index += 1
+        end
+      end
+      ranges << (start...line.size) if start < line.size
+      @ranges[line_index] = ranges unless ranges.empty?
     end
 
     # Masks comments, double-quoted strings and char literals on one line.

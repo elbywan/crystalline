@@ -190,8 +190,29 @@ module Crystalline::Lightweight::TypeUtils
 
   # The element type of an enumerable receiver (Array, Tuple, ...), or nil
   # when the type string is not an enumerable.
+  def set_element_types(type_name : String) : Array(String)?
+    generic_type_arguments(type_name, "Set", 1).try { |parts| expand_type_names(parts[0]) }
+  end
+
+  def slice_element_types(type_name : String) : Array(String)?
+    generic_type_arguments(type_name, "Slice", 1).try { |parts| expand_type_names(parts[0]) }
+  end
+
+  def static_array_parts(type_name : String) : {Array(String), String?}?
+    if parts = generic_type_arguments(type_name, "StaticArray", 2)
+      {parts[0].split(" | ").map(&.strip), parts[1].strip}
+    end
+  end
+
+  def pointer_element_types(type_name : String) : Array(String)?
+    generic_type_arguments(type_name, "Pointer", 1).try { |parts| expand_type_names(parts[0]) }
+  end
+
   def enumerable_element_types(type_name : String) : Array(String)?
-    array_element_types(type_name) || tuple_element_types(type_name).try(&.flatten.uniq)
+    array_element_types(type_name) ||
+      set_element_types(type_name) ||
+      slice_element_types(type_name) ||
+      tuple_element_types(type_name).try(&.flatten.uniq)
   end
 
   # Compiler-semantic accessors whose indexed form carries no usable

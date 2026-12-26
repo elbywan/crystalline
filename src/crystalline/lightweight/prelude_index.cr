@@ -16,7 +16,7 @@ module Crystalline::Lightweight
     @@loading = false
 
     MAGIC          = "CPLI"
-    FORMAT_VERSION = 10_u8
+    FORMAT_VERSION = 11_u8
 
     # Returns the prelude index, or nil while it is being generated on the
     # first run. Never blocks.
@@ -96,7 +96,10 @@ module Crystalline::Lightweight
           arg_count.times do
             arg_name = read_string(io)
             restriction = read_optional_string(io)
-            args << ArgInfo.new(name: arg_name, restriction: restriction, splat: io.read_bytes(UInt8) == 1)
+            splat = io.read_bytes(UInt8) == 1
+            external_name = read_optional_string(io)
+            has_default = io.read_bytes(UInt8) == 1
+            args << ArgInfo.new(name: arg_name, restriction: restriction, splat: splat, external_name: external_name, has_default: has_default)
           end
           type.methods << MethodInfo.new(
             name: method_name,
@@ -136,7 +139,10 @@ module Crystalline::Lightweight
         arg_count.times do
           arg_name = read_string(io)
           restriction = read_optional_string(io)
-          args << ArgInfo.new(name: arg_name, restriction: restriction, splat: io.read_bytes(UInt8) == 1)
+          splat = io.read_bytes(UInt8) == 1
+          external_name = read_optional_string(io)
+          has_default = io.read_bytes(UInt8) == 1
+          args << ArgInfo.new(name: arg_name, restriction: restriction, splat: splat, external_name: external_name, has_default: has_default)
         end
         index.top_level_methods << MethodInfo.new(
           name: method_name,
@@ -181,6 +187,8 @@ module Crystalline::Lightweight
             write_string(io, arg.name)
             write_optional_string(io, arg.restriction)
             io.write_bytes(arg.splat ? 1_u8 : 0_u8)
+            write_optional_string(io, arg.external_name)
+            io.write_bytes(arg.has_default ? 1_u8 : 0_u8)
           end
           write_string_list(io, method.free_vars)
           write_optional_string(io, method.block_restriction)
@@ -208,6 +216,8 @@ module Crystalline::Lightweight
           write_string(io, arg.name)
           write_optional_string(io, arg.restriction)
           io.write_bytes(arg.splat ? 1_u8 : 0_u8)
+          write_optional_string(io, arg.external_name)
+          io.write_bytes(arg.has_default ? 1_u8 : 0_u8)
         end
         write_string_list(io, method.free_vars)
         write_optional_string(io, method.block_restriction)
@@ -249,7 +259,9 @@ module Crystalline::Lightweight
       present = io.read_bytes(UInt8) == 1
       return unless present
 
-      ArgInfo.new(name: read_string(io), restriction: read_optional_string(io))
+      name = read_string(io)
+      restriction = read_optional_string(io)
+      ArgInfo.new(name: name, restriction: restriction)
     end
 
     private def self.read_string_list(io : IO::Memory) : Array(String)
@@ -326,7 +338,7 @@ module Crystalline::Lightweight
         # their full method lists.
         Dir.glob(File.join(path_entry, "**", "*.cr")).sort.each do |file|
           next if file.includes?("/compiler/")
-          if file_index = Index.from_source(File.read(file), file)
+          if file_index = Index.from_source(File.read(file), file, follow_requires: false, track_origin: false)
             compiler_indexes << file_index
           end
         end
@@ -335,7 +347,7 @@ module Crystalline::Lightweight
         next unless Dir.exists?(compiler_dir)
 
         Dir.glob(File.join(compiler_dir, "**", "*.cr")).sort.each do |file|
-          if file_index = Index.from_source(File.read(file), file)
+          if file_index = Index.from_source(File.read(file), file, follow_requires: false, track_origin: false)
             compiler_indexes << file_index
           end
         end

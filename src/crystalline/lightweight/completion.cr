@@ -60,8 +60,12 @@ module Crystalline::Lightweight
       # per method with its own BFS made completion O(methods × scan).
       ranks = method_ranks(type_names)
 
+      context_type = enclosing_type_name
       type_names.each do |type_name|
         methods = @query.methods_for(type_name, class_method: class_method)
+        methods = methods.select do |method|
+          visible_member?(method, type_name, context_type)
+        end
         if Crystalline::Lightweight::Query.subtype_fallback_type?(type_name)
           # Hierarchy roots list the full surface of their subtypes so
           # `node.`-style completions on compiler AST bases offer the
@@ -129,6 +133,9 @@ module Crystalline::Lightweight
             @query.subtypes_for(resolved_name).each do |type_name|
               short_name = type_name.split("::").last
               next unless short_name.starts_with?(fragment)
+              if type = @query.find_type_info(type_name)
+                next unless @query.visible_type_from_file?(type)
+              end
               next if seen.includes?(type_name)
               seen << type_name
               if type = @query.find_type(type_name)
@@ -149,6 +156,7 @@ module Crystalline::Lightweight
         end
 
         @query.all_types.each do |type|
+          next unless @query.visible_type_from_file?(type)
           next unless type.name.split("::").last.starts_with?(fragment) || type.name.starts_with?(fragment)
           next if seen.includes?(type.name)
           seen << type.name
@@ -178,6 +186,7 @@ module Crystalline::Lightweight
         if current_type = inference.current_type_name
           ranks = method_ranks([current_type])
           @query.methods_for(current_type, class_method: inference.class_method_context?).each do |method|
+            next unless visible_member?(method, current_type, current_type)
             next unless method.name.starts_with?(fragment)
             args_signature = method.args.map { |arg| "#{arg.name}:#{arg.restriction}" }.join(",")
             key = "#{method.owner}:#{method.class_method}:#{method.name}(#{args_signature})"
@@ -189,13 +198,39 @@ module Crystalline::Lightweight
       end
 
       @query.top_level_methods.each do |method|
+        next unless @query.visible_from_file?(method)
         next unless method.name.starts_with?(fragment)
         next if seen.includes?(method.name)
         seen << method.name
         items << method_completion_item(method)
       end
 
+      @query.all_types.each do |type|
+        next unless type.kind == TypeKind::Constant
+        next unless @query.visible_type_from_file?(type)
+        short_name = type.name.split("::").last
+        next unless short_name.starts_with?(fragment)
+        next if seen.includes?(short_name)
+        seen << short_name
+        items << type_completion_item(type)
+      end
+
       items
+    end
+
+    private def visible_member?(method : MethodInfo, receiver_type : String, context_type : String?) : Bool
+      return true if method.visibility == "public"
+      return true if context_type && (context_type == receiver_type || context_type.split("::").last == receiver_type.split("::").last ||
+                     context_type == method.owner || context_type.split("::").last == method.owner.split("::").last)
+      return true if method.owner == "::" && @query.visible_from_file?(method)
+      false
+    end
+
+    private def enclosing_type_name : String?
+      inference = Inference.for(@source, @line_number + 1, @context.analysis_column + 1, @query)
+      inference.try(&.current_type_name)
+    rescue
+      nil
     end
 
     private def resolve_receiver(receiver : String) : {Array(String), Bool}
@@ -331,7 +366,8 @@ module Crystalline::Lightweight
 
     private def current_fragment : String
       line = @source.lines(chomp: false)[@line_number]? || ""
-      line[@context.replace_start...@context.replace_end]? || ""
+      cursor = @context.cursor
+      line[@context.replace_start...cursor]? || ""
     end
 
     private def format_method(method : MethodInfo, *, include_owner = false) : String

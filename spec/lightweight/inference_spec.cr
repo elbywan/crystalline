@@ -33,6 +33,15 @@ private def prelude_index : Crystalline::Lightweight::Index
   index
 end
 
+private def infer_syntax_types(source : String) : Crystalline::Lightweight::Inference
+  index = Crystalline::Lightweight::Index.from_source(source)
+  raise "expected syntax index" unless index
+  lines = source.lines(chomp: false)
+  inference = Crystalline::Lightweight::Inference.for(source, lines.size, 1, Crystalline::Lightweight::Query.new(index, secondary: prelude_index))
+  raise "expected inference" unless inference
+  inference
+end
+
 describe Crystalline::Lightweight::Inference do
   it "infers argument restrictions and simple literal assignments before the cursor" do
     index = build_lightweight_index <<-CRYSTAL
@@ -747,5 +756,87 @@ describe Crystalline::Lightweight::Inference do
     inference.should_not be_nil
     # The index records no ivars; the ||= block's hash literal types it.
     inference.not_nil!.types_for_instance_var("@values").should eq(["Hash(String, String)"])
+  end
+
+  it "infers literal, range, regex, interpolation and special-variable types" do
+    inference = infer_syntax_types <<-CRYSTAL
+      greeting = "hello #{1 + 2}"
+      state = :"ready to go"
+      pattern = /(?<code>\\d+)/i
+      inclusive = 'a'..'z'
+      startless = ..5
+      typed = typeof(1, 2)
+      status = $?
+      probe
+      CRYSTAL
+
+    inference.types_for("greeting").should eq(["String"])
+    inference.types_for("state").should eq(["Symbol"])
+    inference.types_for("pattern").should eq(["Regex"])
+    inference.types_for("inclusive").should eq(["Range(Char, Char)"])
+    inference.types_for("startless").should eq(["Range(Nil, Int32)"])
+    inference.types_for("typed").should eq(["Int32.class"])
+    inference.types_for("status").should eq(["Process::Status"])
+  end
+
+  it "infers collection constructors and indexed named tuples" do
+    inference = infer_syntax_types <<-CRYSTAL
+      coordinates = {x: 1, y: 2.5}
+      latitude = coordinates[:y]
+      unique = Set{1, 2, 3}
+      slice = Bytes[1, 2, 3]
+      byte = slice[1]
+      fixed = StaticArray[1, 2, 3]
+      reserved = [1, 2] of Int32 | Float64
+      probe
+      CRYSTAL
+
+    inference.types_for("latitude").should eq(["Float64"])
+    inference.types_for("unique").should eq(["Set(Int32)"])
+    inference.types_for("slice").should eq(["Slice(UInt8)"])
+    inference.types_for("byte").should eq(["UInt8"])
+    inference.types_for("fixed").should eq(["StaticArray(Int32, 3)"])
+    inference.types_for("reserved").should eq(["Array(Int32 | Float64)"])
+  end
+
+  it "selects the matching numeric operator overload" do
+    inference = infer_syntax_types <<-CRYSTAL
+      sum = 1 + 2 * 3 ** 2
+      fraction = 5 / 2
+      bits = (~0_u8 & 3_u8) | 8_u8
+      wrapped = 255_u8 &+ 1_u8
+      mask = 1_u64 << 32
+      probe
+      CRYSTAL
+
+    inference.types_for("sum").should eq(["Int32"])
+    inference.types_for("fraction").should eq(["Float64"])
+    inference.types_for("bits").should eq(["UInt8"])
+    inference.types_for("wrapped").should eq(["UInt8"])
+    inference.types_for("mask").should eq(["UInt64"])
+  end
+
+  it "infers primitive layout and pointer intrinsics" do
+    inference = infer_syntax_types <<-CRYSTAL
+      class LayoutExample
+        def initialize(@count : Int32)
+        end
+      end
+
+      bytes = sizeof(Int64)
+      alignment = alignof(Int64)
+      offset = offsetof(LayoutExample, @count)
+      storage = uninitialized Int32
+      storage = 7
+      address = pointerof(storage)
+      pointed = address.value
+      probe
+      CRYSTAL
+
+    inference.types_for("bytes").should eq(["Int32"])
+    inference.types_for("alignment").should eq(["Int32"])
+    inference.types_for("offset").should eq(["Int32"])
+    inference.types_for("address").should eq(["Pointer(Int32)"])
+    inference.types_for("pointed").should eq(["Int32"])
   end
 end
