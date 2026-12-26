@@ -1,4 +1,5 @@
 require "../diagnostics"
+require "../llvm_config"
 require "./cursor_visitor"
 require "./submodule_visitor"
 
@@ -61,6 +62,7 @@ module Crystalline::Analysis
 
   # Compile an array of *sources*.
   def self.compile(server : LSP::Server, sources : Array(Crystal::Compiler::Source), *, lib_path : String? = nil, file_overrides : Hash(String, String)? = nil, ignore_diagnostics = false, wants_doc = false, fail_fast = false, top_level = false, compiler_flags : Array(String) = [] of String)
+    LLVMConfig.ensure_configured
     diagnostics = Diagnostics.new
     reply_channel = Channel(Crystal::Compiler::Result | Exception).new
 
