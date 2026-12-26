@@ -69,7 +69,9 @@ class Crystalline::Workspace
 
     @result_cache.invalidate(file_uri)
     invalidate_project_caches(parsed_uri, document)
-    @query_cache_lock.synchronize { @query_cache.delete(file_uri) }
+    # Any open document can contribute declarations consumed by another
+    # document's lightweight query, so invalidate every cached query.
+    @query_cache_lock.synchronize { @query_cache.clear }
   end
 
   def close_document(server : LSP::Server, params : LSP::DidCloseTextDocumentParams)
@@ -81,7 +83,7 @@ class Crystalline::Workspace
     # may have changed on disk, so the next query rebuilds it.
     project_for_file(parsed_uri).try(&.source_index = nil)
     invalidate_project_caches(parsed_uri, document)
-    @query_cache_lock.synchronize { @query_cache.delete(file_uri) }
+    @query_cache_lock.synchronize { @query_cache.clear }
     Diagnostics.new.init_value(file_uri).publish(server) unless document.try(&.project?)
   end
 
@@ -96,6 +98,7 @@ class Crystalline::Workspace
     # is rebuilt (or the compile replaces it with the semantic index).
     project_for_file(parsed_uri).try(&.source_index = nil)
     invalidate_project_caches(parsed_uri, document)
+    @query_cache_lock.synchronize { @query_cache.clear }
   end
 
   def format_document(params : LSP::DocumentFormattingParams) : {String, TextDocument}?
@@ -287,44 +290,55 @@ class Crystalline::Workspace
       end
     end
 
-    query = if project = document.project? || Project.best_fit_for_file(@projects, document.uri, require_dependency: false)
-              if project_index = project.lightweight_index
-                if document.dirty? || !project.dependencies.includes?(document.uri.decoded_path)
-                  # The buffer diverges from what was compiled, or the file is
-                  # not part of the compiled program at all (e.g. a new file
-                  # not yet required): overlay the source index on top of the
-                  # project index. The overlay is a small per-file index; the
-                  # project index is shared across documents instead of being
-                  # copied per keystroke.
-                  source_index = Crystalline::Lightweight::Index.from_source(fix_source(document.contents), document.uri.decoded_path)
-                  Crystalline::Lightweight::Query.new(project_index, project.semantic_summary, secondary: Crystalline::Lightweight::PreludeIndex.get, overlay: source_index)
-                else
-                  # A clean dependency buffer matches the compiled sources:
-                  # the project index is authoritative, no overlay needed.
-                  Crystalline::Lightweight::Query.new(project_index, project.semantic_summary, secondary: Crystalline::Lightweight::PreludeIndex.get)
-                end
+    project = document.project? || Project.best_fit_for_file(@projects, document.uri, require_dependency: false)
+    current_path = document.uri.decoded_path
+    compiled = project.try(&.lightweight_index)
+
+    query = if project && (project_index = compiled)
+              overlay = lightweight_overlay_for(document, project, include_current: document.dirty?)
+              if overlay
+                Crystalline::Lightweight::Query.new(project_index, project.semantic_summary, secondary: Crystalline::Lightweight::PreludeIndex.get, overlay: overlay, current_path: current_path)
+              else
+                # A clean document matches the compiled sources: the project
+                # index is authoritative, no overlay needed.
+                Crystalline::Lightweight::Query.new(project_index, project.semantic_summary, secondary: Crystalline::Lightweight::PreludeIndex.get, current_path: current_path)
               end
             end
 
+    overlay = lightweight_overlay_for(document, project, include_current: true) unless query
+
     query ||= begin
-      source_index = Crystalline::Lightweight::Index.from_source(fix_source(document.contents), document.uri.decoded_path)
-      if source_index
-        # Before the project index exists (no compile yet), the base index
-        # is the project's own source files parsed from disk, so receivers
-        # of project types (e.g. `workspace`) resolve from the very first
-        # keystroke. The stdlib prelude is layered underneath.
-        project_index = document.project?.try(&.source_index)
-        project_index ||= Project.best_fit_for_file(@projects, document.uri, require_dependency: false).try(&.source_index)
+      # Before the project index exists (no compile yet), the base index is
+      # the project's own source files parsed from disk (or from dirty open
+      # buffers via the overlay), so project receivers resolve from the very
+      # first keystroke. The stdlib prelude is layered underneath.
+      project_index = project.try(&.source_index)
+      if overlay
         if project_index
           if prelude = Crystalline::Lightweight::PreludeIndex.get
-            Crystalline::Lightweight::Query.new(project_index, secondary: prelude, overlay: source_index)
+            Crystalline::Lightweight::Query.new(project_index, secondary: prelude, overlay: overlay, current_path: current_path)
           else
-            Crystalline::Lightweight::Query.new(project_index, overlay: source_index)
+            Crystalline::Lightweight::Query.new(project_index, overlay: overlay, current_path: current_path)
           end
         elsif prelude = Crystalline::Lightweight::PreludeIndex.get
-          Crystalline::Lightweight::Query.new(prelude, overlay: source_index)
+          Crystalline::Lightweight::Query.new(prelude, overlay: overlay, current_path: current_path)
         else
-          Crystalline::Lightweight::Query.new(source_index)
+          Crystalline::Lightweight::Query.new(overlay, current_path: current_path)
+        end
+      elsif project_index
+        if prelude = Crystalline::Lightweight::PreludeIndex.get
+          Crystalline::Lightweight::Query.new(project_index, secondary: prelude, current_path: current_path)
+        else
+          Crystalline::Lightweight::Query.new(project_index, current_path: current_path)
+        end
+      else
+        source_index = Crystalline::Lightweight::Index.from_source(fix_source(document.contents), document.uri.decoded_path)
+        if source_index
+          if prelude = Crystalline::Lightweight::PreludeIndex.get
+            Crystalline::Lightweight::Query.new(prelude, overlay: source_index, current_path: current_path)
+          else
+            Crystalline::Lightweight::Query.new(source_index, current_path: current_path)
+          end
         end
       end
     end
@@ -337,6 +351,37 @@ class Crystalline::Workspace
       end
     end
     query
+  end
+
+  # Build a combined overlay from every dirty open document belonging to the
+  # same project. Parsing all dirty buffers together keeps cross-file edits
+  # (e.g. a helper method edited in a required file) visible in the querying
+  # document. The overlay keeps the current document's path for file-local
+  # visibility checks while its declarations carry per-file origins.
+  private def lightweight_overlay_for(document : TextDocument, project : Project?, *, include_current : Bool) : Crystalline::Lightweight::Index?
+    current_path = document.uri.decoded_path
+    project_root = project.try(&.root_uri.decoded_path)
+    documents = @documents_mutex.synchronize { @opened_documents.values.dup }
+    indexes = [] of Crystalline::Lightweight::Index
+
+    documents.each do |doc|
+      path = doc.uri.decoded_path
+      is_current = path == current_path
+      next unless is_current ? include_current : doc.dirty?
+      if project_root && !is_current && !path.starts_with?(project_root + File::SEPARATOR)
+        next
+      end
+      source = fix_source(doc.contents)
+      if index = Crystalline::Lightweight::Index.from_source(source, path, follow_requires: false)
+        index.source_texts[File.expand_path(path)] = source
+        indexes << index
+      end
+    end
+
+    return if indexes.empty?
+    merged = indexes.size == 1 ? indexes.first : Crystalline::Lightweight::Index.merge(indexes)
+    merged.source_path = current_path
+    merged
   end
 
   # Rebuild the cached lightweight query of every opened document in the

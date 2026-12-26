@@ -690,4 +690,17 @@ describe Crystalline::BrokenSourceFixer do
       expect_raises(Crystal::SyntaxException) { Crystal::Parser.parse(fixed) }
     end
   end
+
+  it "closes truncated delimiters and trailing strings at EOF" do
+    cases = {
+      "class WorkQueue\n  def dequeue; end; end; Array(Int32\n"                                   => "def dequeue",
+      "caption = unfinished_caption\np caption\n\ndef unfinished_caption; 7; end; def pending(\n" => "def unfinished_caption",
+      "p read_value(1)\n\ndef read_value(units); units; end; \"unfinished\n"                      => "def read_value(units)",
+    }
+    cases.each do |source, expected|
+      fixed = Crystalline::BrokenSourceFixer.fix(source)
+      Crystal::Parser.parse(fixed)
+      fixed.should contain(expected)
+    end
+  end
 end

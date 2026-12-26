@@ -371,8 +371,11 @@ module Crystalline::Lightweight
     private def infer_types(node : Crystal::ASTNode) : Array(String)
       case node
       when Crystal::Expressions
-        # Parenthesized expressions: the value is the last expression.
-        node.expressions.last?.try { |last| infer_expression_result_types(last) } || [] of String
+        # Parenthesized expressions evaluate left to right; assignments
+        # before the tail (`(display = x; display)`) feed the result.
+        return [] of String if node.expressions.empty?
+        node.expressions[0...-1].each { |expression| process_node(expression, apply_cursor_bounds: false) }
+        infer_expression_result_types(node.expressions.last)
       when Crystal::ExceptionHandler
         # A begin/end expression's value is the union of the normal body
         # (or else clause) and each rescue branch.
@@ -1761,11 +1764,14 @@ module Crystalline::Lightweight
       if cached = @source_cache[key]?
         return cached
       end
-      unless File.file?(filename)
-        @source_cache[key] = {nil, ""}
-        return {nil, ""}
+      source = @query.source_text_for(filename)
+      unless source
+        unless File.file?(filename)
+          @source_cache[key] = {nil, ""}
+          return {nil, ""}
+        end
+        source = File.read(filename)
       end
-      source = File.read(filename)
       ast = begin
         parser = Crystal::Parser.new(source)
         parser.wants_doc = true
@@ -2002,13 +2008,6 @@ module Crystalline::Lightweight
         score += block_param ? 40 : 5
       else
         score += block_param ? 5 : 20
-      end
-
-      # Prefer class/instance method view matching the receiver.
-      if !receiver_types.empty?
-        if method.class_method && receiver_types.any? { |type_name| !type_name.ends_with?(".class") && @query.find_type_info(type_name) && false }
-          # no-op: class-method selection is handled by the caller's method lookup
-        end
       end
 
       score
@@ -2271,13 +2270,18 @@ module Crystalline::Lightweight
         if object = node.obj
           if type_name = type_expression_name(object)
             if resolved = @query.resolve_type_name(type_name, namespace: @current_type_name)
-              methods = @query.methods_named(resolved, node.name, class_method: true)
-              methods = select_call_overloads(methods, node, [resolved])
-              apply_out_parameter_effects(node, methods)
-              class_return_types = methods.flat_map do |method|
-                infer_method_call_return_types(method, node, [resolved])
-              end.uniq
-              return class_return_types unless class_return_types.empty?
+              type_info = @query.find_type_info(resolved)
+              # Constants borrow their value's instance methods; only
+              # real type paths resolve through the class-method view.
+              unless type_info && type_info.kind == TypeKind::Constant
+                methods = @query.methods_named(resolved, node.name, class_method: true)
+                methods = select_call_overloads(methods, node, [resolved])
+                apply_out_parameter_effects(node, methods)
+                class_return_types = methods.flat_map do |method|
+                  infer_method_call_return_types(method, node, [resolved])
+                end.uniq
+                return class_return_types unless class_return_types.empty?
+              end
             end
           end
         end

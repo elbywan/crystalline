@@ -122,6 +122,48 @@ describe Crystalline::Lightweight::Query do
     query.resolve_type_name("Side").should eq("Side")
   end
 
+  it "replaces stale declarations from the edited file" do
+    path = "/tmp/crystalline-lightweight-dirty-overlay.cr"
+    base = Crystalline::Lightweight::Index.from_source(<<-CRYSTAL, path).not_nil!
+      class Token
+        def value : Int32
+          1
+        end
+
+        def removed : Int32
+          2
+        end
+      end
+
+      alias TokenValue = Int32
+
+      def helper : Int32
+        1
+      end
+      CRYSTAL
+    overlay = Crystalline::Lightweight::Index.from_source(<<-CRYSTAL, path).not_nil!
+      class Token
+        def value : String
+          "x"
+        end
+      end
+
+      alias TokenValue = String
+
+      def helper : String
+        "x"
+      end
+      CRYSTAL
+
+    query = Crystalline::Lightweight::Query.new(base, overlay: overlay, current_path: path)
+    token_methods = query.methods_for("Token")
+    token_methods.map(&.name).should eq(["value"])
+    token_methods.first.return_type.should eq("String")
+    query.find_type("TokenValue").not_nil!.parent_types.should eq(["String"])
+    query.top_level_methods.map(&.name).should eq(["helper"])
+    query.top_level_methods.first.return_type.should eq("String")
+  end
+
   it "resolves methods through overlay-redefined parent types" do
     # Parent/child relationships are only recorded by the compiled program
     # index, so the base index comes from a top-level semantic pass.

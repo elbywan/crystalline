@@ -72,6 +72,28 @@ class Crystalline::BrokenSourceFixer
     fixed = balanced.join("\n")
     return fixed if parses?(fixed)
 
+    # A truncation can leave an unclosed delimiter or string at the end
+    # of the buffer (e.g. `Array(Int32` or an unterminated signature edit).
+    # Close those first: the parser may then succeed without the keyword
+    # balancing pass, and when it still needs a missing `end`, balancing
+    # sees the line with its delimiters already closed.
+    source = lines.join("\n")
+    closers = missing_closers(source)
+    if !closers.empty?
+      closed = source + closers
+      return closed if parses?(closed)
+      closed_lines = lines.dup
+      closed_lines[-1] = "#{closed_lines[-1]}#{closers}"
+      balanced = closed_lines.dup
+      balance!(balanced)
+      fixed = balanced.join("\n")
+      return fixed if parses?(fixed)
+    end
+    ["\"", "'"].each do |quote|
+      closed = source + quote
+      return closed if parses?(closed)
+    end
+
     # Mid-edit truncations can leave unterminated calls (`foo.bar(` with
     # the closing paren deleted): append the missing closing delimiters
     # at the end of the file so the rest parses.

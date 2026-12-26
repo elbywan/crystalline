@@ -752,4 +752,66 @@ describe Crystalline::Workspace do
       workspace.hover(server, uri, position).should be_nil
     end
   end
+
+  it "refreshes lightweight hover after editing another open project file" do
+    root = File.join(Dir.tempdir, "crystalline-workspace-cross-file-#{Random::Secure.hex(8)}")
+    Dir.mkdir_p(File.join(root, "src"))
+    File.write(File.join(root, "shard.yml"), <<-YAML)
+      name: workspace_cross_file
+      targets:
+        workspace_cross_file:
+          main: src/main.cr
+      YAML
+    main_source = <<-CRYSTAL
+      require "./helper"
+
+      value = helper_value
+      p value
+      CRYSTAL
+    helper_source = <<-CRYSTAL
+      def helper_value
+        42
+      end
+      CRYSTAL
+    main_path = File.join(root, "src", "main.cr")
+    helper_path = File.join(root, "src", "helper.cr")
+    File.write(main_path, main_source)
+    File.write(helper_path, helper_source)
+
+    begin
+      Crystalline::EnvironmentConfig.run
+      server = LSP::Server.new(IO::Memory.new, IO::Memory.new)
+      workspace = Crystalline::Workspace.new(server, "file://#{root}")
+      main_uri = "file://#{main_path}"
+      helper_uri = "file://#{helper_path}"
+      workspace.open_document(LSP::DidOpenTextDocumentParams.new(
+        text_document: LSP::TextDocumentItem.new(uri: main_uri, language_id: "crystal", version: 1, text: main_source),
+      ))
+      workspace.open_document(LSP::DidOpenTextDocumentParams.new(
+        text_document: LSP::TextDocumentItem.new(uri: helper_uri, language_id: "crystal", version: 1, text: helper_source),
+      ))
+
+      position = LSP::Position.new(line: 3, character: 2)
+      before = workspace.hover(server, URI.parse(main_uri), position)
+      before.not_nil!.contents.as(LSP::MarkupContent).value.should contain("Int32")
+
+      workspace.update_document(server, LSP::DidChangeTextDocumentParams.new(
+        text_document: LSP::VersionedTextDocumentIdentifier.new(uri: helper_uri, version: 2),
+        content_changes: [
+          LSP::DidChangeTextDocumentParams::TextDocumentContentChangeEvent.new(
+            range: LSP::Range.new(
+              start: LSP::Position.new(line: 1, character: 2),
+              end: LSP::Position.new(line: 1, character: 4),
+            ),
+            text: "\"auto\"",
+          ),
+        ],
+      ))
+
+      after = workspace.hover(server, URI.parse(main_uri), position)
+      after.not_nil!.contents.as(LSP::MarkupContent).value.should contain("String")
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
 end
