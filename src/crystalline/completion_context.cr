@@ -11,6 +11,7 @@ class Crystalline::CompletionContext
 
   getter trigger_character : String?
   getter analysis_column : Int32
+  getter cursor : Int32 = 0
   getter replace_start : Int32
   getter replace_end : Int32
 

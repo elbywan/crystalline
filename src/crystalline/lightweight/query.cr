@@ -36,6 +36,67 @@ module Crystalline::Lightweight
     def initialize(@index : Index, @summary : Summary? = nil, @overlay : Index? = nil, @secondary : Index? = nil)
     end
 
+    # The source file currently being queried: overlay indexes are built
+    # for the open document, project indexes have no single source path.
+    def current_source_path : String?
+      @overlay.try(&.source_path) || @index.source_path
+    end
+
+    def macros_named(name : String) : Array(MacroInfo)
+      result = [] of MacroInfo
+      [@overlay, @index, @secondary].each do |source|
+        next unless source
+        source.macros.each do |macro_info|
+          next unless macro_info.name == name
+          if macro_info.visibility != "public" && macro_info.owner == "::"
+            origin = macro_info.origin
+            current = current_source_path
+            next if origin && current && File.expand_path(origin) != File.expand_path(current)
+          end
+          next if result.any? { |existing| existing.name == macro_info.name && existing.owner == macro_info.owner && existing.location == macro_info.location && existing.origin == macro_info.origin }
+          result << macro_info
+        end
+      end
+      result
+    end
+
+    # A query scoped to one source file (plus its own requires), used to
+    # evaluate an untyped method body in the file-local context where it
+    # was declared (file-private declarations included).
+    def scoped_for_file(file_path : String) : Query?
+      return self if (current = current_source_path) && File.expand_path(current) == File.expand_path(file_path)
+      return unless File.file?(file_path)
+      source = File.read(file_path)
+      scoped_index = Index.from_source(source, file_path) || return
+      base_index = if overlay = @overlay
+                     merged = Index.merge([scoped_index, overlay])
+                     merged.source_path = scoped_index.source_path
+                     merged
+                   else
+                     scoped_index
+                   end
+      secondary_index = @secondary || @index
+      Query.new(base_index, summary: @summary, secondary: secondary_index)
+    rescue
+      nil
+    end
+
+    # Whether a top-level declaration is visible from *file*. Private
+    # top-level declarations are file-local in Crystal; class members use
+    # their own owner visibility rules handled by completion.
+    def visible_from_file?(method : MethodInfo, file : String? = current_source_path) : Bool
+      return true if method.visibility == "public"
+      return true if (method.owner != "::" && method.owner != "")
+      origin = method.origin
+      origin.nil? || file.nil? || File.expand_path(origin) == File.expand_path(file)
+    end
+
+    def visible_type_from_file?(type : TypeInfo, file : String? = current_source_path) : Bool
+      return true if type.visibility == "public"
+      origin = type.origin
+      origin.nil? || file.nil? || File.expand_path(origin) == File.expand_path(file)
+    end
+
     def cached_untyped_arg_types(key : String) : Hash(String, Array(String))?
       @untyped_arg_types.try(&.[key]?)
     end
@@ -85,6 +146,10 @@ module Crystalline::Lightweight
     def resolve_type_name(name : String, namespace : String? = nil) : String?
       normalized = name.strip
       normalized = normalized.lchop("::")
+      # A bare single-letter type variable (`T`, `U`, `K`, `V`) is not a
+      # concrete type: never resolve it to some unrelated nested type that
+      # happens to share the short name.
+      return normalized if normalized.matches?(/\A[A-Z]\d*\z/)
 
       # Lexical resolution: a name defined in the enclosing namespace
       # shadows the top-level one (`Priority::Value` beats the stdlib's
@@ -132,6 +197,65 @@ module Crystalline::Lightweight
         index += 1
       end
       index
+    end
+
+    # Whether a concrete type satisfies a method argument restriction:
+    # exact names and aliases match, and subtype relationships follow the
+    # recorded parent graph (generic templates are matched by base name).
+    def type_accepts?(actual : String, expected : String) : Bool
+      actual = actual.strip.lchop("::")
+      expected = expected.strip.lchop("::")
+      return true if actual == expected || expected == "T" || expected.matches?(/\A[A-Z]\d*\z/)
+      return true if expected.ends_with?(".class") && (actual == expected || actual == expected.rchop(".class"))
+      return true if actual.ends_with?(".class") && expected == actual.rchop(".class")
+
+      actual_base = actual.split('(').first
+      expected_base = expected.split('(').first
+      return true if actual_base && expected_base && actual_base == expected_base
+      numeric_actual = %w[Int8 Int16 Int32 Int64 Int128 UInt8 UInt16 UInt32 UInt64 UInt128 Float32 Float64]
+      return true if expected == "Number" && actual_base && numeric_actual.includes?(actual_base)
+      return true if expected == "Int" && actual_base && (actual_base.starts_with?("Int") || actual_base.starts_with?("UInt"))
+      return true if expected == "Float" && actual_base && actual_base.starts_with?("Float")
+
+      visited = Set(String).new
+      queue = [actual]
+      until queue.empty?
+        current = queue.shift
+        next unless visited.add?(current)
+        if current == expected || current.split('(').first == expected_base
+          return true
+        end
+        info = find_type_info(current)
+        next unless info
+        info.parent_types.each do |parent|
+          return true if parent == expected || parent.split('(').first == expected_base
+          queue << parent
+        end
+      end
+      false
+    end
+
+    def generic_template(base_name : String) : TypeInfo?
+      generic_candidate_names(base_name).sort_by(&.size).each do |candidate_name|
+        if type = @overlay.try(&.types[candidate_name]?)
+          return type
+        end
+        if type = @index.types[candidate_name]?
+          return type
+        end
+        if type = @secondary.try(&.types[candidate_name]?)
+          return type
+        end
+      end
+      nil
+    end
+
+    def type_var_mapping(type_name : String) : Hash(String, String)
+      return {} of String => String unless type_name.includes?('(')
+      specialization = generic_specialization(type_name) do |candidate_name|
+        @overlay.try(&.types[candidate_name]?) || @index.types[candidate_name]? || @secondary.try(&.types[candidate_name]?)
+      end
+      specialization ? specialization[1] : {} of String => String
     end
 
     def methods_for(type_name : String, *, class_method = false, include_macros = false) : Array(MethodInfo)
@@ -450,15 +574,29 @@ module Crystalline::Lightweight
       # user edited the definition), otherwise the indexed method is kept.
       if overlay_type = @overlay.try(&.types[type_name]?)
         overlay_methods = select_methods(overlay_type.methods, overlay_type, class_method, include_macros)
-        overlay_methods.each do |method|
-          next unless method.class_method == class_method && (include_macros || !method.macro)
-
-          if existing_index = methods.index { |existing| Index.same_method?(existing, method) }
-            existing = methods[existing_index]
-            methods[existing_index] = method if existing.location != method.location
-          else
-            methods << method
+        type_known_in_base = @index.types.has_key?(type_name) || @secondary.try(&.types.has_key?(type_name)) == true
+        filtered_overlay = overlay_methods.select { |method| method.class_method == class_method && (include_macros || !method.macro) }
+        has_reopened = filtered_overlay.any? do |method|
+          filtered_overlay.count { |other| Index.same_method?(method, other) } > 1
+        end
+        if has_reopened
+          filtered_overlay.each do |method|
+            methods.reject! { |existing| Index.same_method?(existing, method) }
           end
+          methods.concat(filtered_overlay)
+        elsif type_known_in_base
+          filtered_overlay.each do |method|
+            if existing_index = methods.index { |existing| Index.same_method?(existing, method) }
+              existing = methods[existing_index]
+              methods[existing_index] = method if existing.location != method.location
+            else
+              methods << method
+            end
+          end
+        else
+          # A source-only type may define the same signature more than once
+          # (reopened classes, `previous_def`): preserve all definitions.
+          methods.concat(filtered_overlay)
         end
         parent_types.concat(overlay_type.parent_types)
       end
@@ -473,12 +611,12 @@ module Crystalline::Lightweight
           union_parts = TypeUtils.split_top_level(resolved_parent, '|')
           if union_parts.size > 1
             union_parts.each do |part|
-              methods = merge_methods(methods, methods_for(part.strip, class_method: class_method, include_macros: include_macros, visited: visited))
+              methods = merge_inherited_methods(methods, methods_for(part.strip, class_method: class_method, include_macros: include_macros, visited: visited))
             end
             next
           end
         end
-        methods = merge_methods(methods, methods_for(resolved_parent, class_method: class_method, include_macros: include_macros, visited: visited))
+        methods = merge_inherited_methods(methods, methods_for(resolved_parent, class_method: class_method, include_macros: include_macros, visited: visited))
       end
 
       summary_types_for(type_name).each do |summary_type|
@@ -589,10 +727,26 @@ module Crystalline::Lightweight
     # returned method is valid for some subtype.
     def methods_named(type_name : String, method_name : String, *, class_method : Bool, include_macros : Bool = false) : Array(MethodInfo)
       found = methods_for(type_name, class_method: class_method, include_macros: include_macros).select { |method| method.name == method_name }
+      found = latest_definitions(found) unless found.empty?
       return found unless found.empty?
       return found unless Query.subtype_fallback_type?(type_name)
 
-      subtype_methods_for(type_name, class_method: class_method, include_macros: include_macros).select { |method| method.name == method_name }
+      subtypes = subtype_methods_for(type_name, class_method: class_method, include_macros: include_macros).select { |method| method.name == method_name }
+      latest_definitions(subtypes)
+    end
+
+    # Reopened definitions with the same signature: a call sees the latest
+    # declaration, while `previous_def` can still inspect the full list.
+    private def latest_definitions(methods : Array(MethodInfo)) : Array(MethodInfo)
+      result = [] of MethodInfo
+      methods.each do |method|
+        if index = result.index { |existing| Index.same_method?(existing, method) }
+          result[index] = method
+        else
+          result << method
+        end
+      end
+      result
     end
 
     # A reverse-parent map built once: parent name (as recorded, plus its
@@ -726,11 +880,18 @@ module Crystalline::Lightweight
         return unless actual_args.size >= trailing
 
         mapping = {} of String => String
-        mapping[splat_param] = actual_args[0, actual_args.size - trailing].join(" | ")
+        mapping[splat_param] = actual_args[0, actual_args.size - trailing].join(", ")
         candidate_params[1..].each_with_index do |param, index|
           mapping[param] = actual_args[actual_args.size - trailing + index]
         end
         return mapping
+      end
+
+      # A single-parameter generic receiving several arguments (a splat
+      # specialization such as `Indexable(*T)` resolved as `Indexable(T)`
+      # with the tuple element args): its parameter is the union of them.
+      if candidate_params.size == 1 && actual_args.size > 1
+        return {candidate_params[0] => actual_args.join(" | ")}
       end
 
       nil
@@ -768,6 +929,8 @@ module Crystalline::Lightweight
         block_restriction: method.block_restriction.try { |restriction| substitute_type_vars(restriction, mapping) },
         double_splat: method.double_splat,
         block_arg: method.block_arg,
+        visibility: method.visibility,
+        origin: method.origin,
       )
     end
 
@@ -786,6 +949,22 @@ module Crystalline::Lightweight
       return parent_type if base_name && base_name.includes?("::")
       namespace = type_name.rpartition("::").first?
       resolve_type_name(parent_type, namespace: namespace) || parent_type
+    end
+
+    # Inherited methods never override a method the subtype already
+    # declares with the same signature; extra overloads are appended.
+    private def merge_inherited_methods(base_methods : Array(MethodInfo), inherited_methods : Array(MethodInfo)) : Array(MethodInfo)
+      return base_methods if inherited_methods.empty?
+      merged = base_methods.dup
+      existing = Set(String).new
+      merged.each { |method| existing << method_merge_key(method) }
+      inherited_methods.each do |method|
+        key = method_merge_key(method)
+        next if existing.includes?(key)
+        existing << key
+        merged << method
+      end
+      merged
     end
 
     private def merge_methods(base_methods : Array(MethodInfo), summary_methods : Array(MethodInfo)) : Array(MethodInfo)
@@ -818,6 +997,8 @@ module Crystalline::Lightweight
             block_restriction: existing.block_restriction || summary_method.block_restriction,
             double_splat: existing.double_splat || summary_method.double_splat,
             block_arg: existing.block_arg || summary_method.block_arg,
+            visibility: existing.visibility,
+            origin: existing.origin || summary_method.origin,
           )
         else
           existing_index[key] = merged.size

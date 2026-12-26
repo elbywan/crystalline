@@ -1,7 +1,21 @@
 require "compiler/crystal/syntax"
+require "./macro_engine"
 require "./type_utils"
 
 module Crystalline::Lightweight
+  record AnnotationInfo, args : Array(String) = [] of String, named : Hash(String, String) = {} of String => String
+
+  record MacroInfo,
+    name : String,
+    owner : String,
+    node : Crystal::Macro,
+    namespace : String? = nil,
+    origin : String? = nil,
+    visibility : String = "public",
+    location : Crystal::Location? = nil,
+    name_location : Crystal::Location? = nil,
+    doc : String? = nil
+
   enum TypeKind
     Class
     Module
@@ -18,7 +32,9 @@ module Crystalline::Lightweight
     name : String,
     restriction : String?,
     # True for a splat argument (`*args`).
-    splat : Bool = false
+    splat : Bool = false,
+    external_name : String? = nil,
+    has_default : Bool = false
 
   record MethodInfo,
     name : String,
@@ -35,12 +51,18 @@ module Crystalline::Lightweight
     block_restriction : String? = nil,
     # `**args` and `&block` arguments, which `Def#args` does not include.
     double_splat : ArgInfo? = nil,
-    block_arg : ArgInfo? = nil
+    block_arg : ArgInfo? = nil,
+    visibility : String = "public",
+    origin : String? = nil
 
   class TypeInfo
     getter name : String
     getter kind : TypeKind
     getter doc : String?
+    property visibility : String = "public"
+    property origin : String? = nil
+    getter annotations = {} of String => AnnotationInfo
+    getter ivar_annotations = {} of String => Hash(String, AnnotationInfo)
     getter methods = [] of MethodInfo
     getter subtypes = [] of String
     getter parent_types = [] of String
@@ -62,6 +84,11 @@ module Crystalline::Lightweight
   class Index
     getter types = {} of String => TypeInfo
     getter top_level_methods = [] of MethodInfo
+    getter macros = [] of MacroInfo
+    property source_path : String? = nil
+    property current_origin : String? = nil
+    @current_visibility : String? = nil
+    @macro_expansion_guard : Set(String)? = nil
     # Word-list constants (`COLORS = %w(...)`) that `{% for name in COLORS %}`
     # loops iterate: filled while walking this index's own source.
     @constant_word_lists = {} of String => Array(String)
@@ -75,6 +102,12 @@ module Crystalline::Lightweight
       indexes.each do |index|
         index.types.each do |name, type|
           if existing = merged.types[name]?
+            # Same-named private declarations in different files are
+            # file-local and must not be merged together.
+            if (existing.visibility != "public" || type.visibility != "public") &&
+               existing.origin != type.origin
+              next
+            end
             type.methods.each do |method|
               if existing_index = existing.methods.index { |m| same_method?(m, method) }
                 # The compiled (semantic) def often drops the block
@@ -117,6 +150,10 @@ module Crystalline::Lightweight
           end
         end
         merged.top_level_methods.concat(index.top_level_methods)
+        index.macros.each do |macro_info|
+          next if merged.macros.any? { |existing| existing.name == macro_info.name && existing.owner == macro_info.owner && existing.location == macro_info.location }
+          merged.macros << macro_info
+        end
       end
       merged
     end
@@ -130,7 +167,10 @@ module Crystalline::Lightweight
         left.owner == right.owner &&
         left.class_method == right.class_method &&
         left.macro == right.macro &&
-        left.args.map(&.restriction) == right.args.map(&.restriction)
+        left.args.map(&.restriction) == right.args.map(&.restriction) &&
+        left.block_arg.nil? == right.block_arg.nil? &&
+        left.block_restriction == right.block_restriction &&
+        left.double_splat.nil? == right.double_splat.nil?
     end
 
     def self.from_program(program : Crystal::Program) : self
@@ -149,7 +189,7 @@ module Crystalline::Lightweight
       end
     end
 
-    def self.from_source(source : String, filename : String? = nil) : self?
+    def self.from_source(source : String, filename : String? = nil, *, follow_requires : Bool = true, track_origin : Bool = true, visited : Set(String)? = nil) : self?
       parser = Crystal::Parser.new(source)
       parser.wants_doc = true
       # The parser defaults locations to an empty filename: leave it alone
@@ -157,31 +197,206 @@ module Crystalline::Lightweight
       parser.filename = filename if filename
       ast = parser.parse
 
+      file_key = filename ? File.expand_path(filename) : nil
+      seen = visited || Set(String).new
+      seen << file_key if file_key
+
       new.tap do |index|
+        index.source_path = file_key if track_origin
+        index.current_origin = track_origin ? file_key : nil
         index.index_syntax_node(ast)
+        index.resolve_documentation_directives
+        index.stamp_origin(file_key) if track_origin
+        index.current_origin = nil
+        if follow_requires && file_key
+          index.merge_required_files(ast, File.dirname(file_key), seen)
+        end
       end
     rescue Crystal::SyntaxException
       nil
     end
 
+    protected def stamp_origin(file_key : String?)
+      return unless file_key
+      @types.each_value do |type|
+        type.origin ||= file_key
+        type.methods.each_with_index do |method, index|
+          next if method.origin
+          type.methods[index] = method_with_origin(method, file_key)
+        end
+      end
+      @top_level_methods.each_with_index do |method, index|
+        next if method.origin
+        @top_level_methods[index] = method_with_origin(method, file_key)
+      end
+      @macros.each_with_index do |macro_info, index|
+        next if macro_info.origin
+        @macros[index] = MacroInfo.new(
+          name: macro_info.name,
+          owner: macro_info.owner,
+          node: macro_info.node,
+          namespace: macro_info.namespace,
+          origin: file_key,
+          visibility: macro_info.visibility,
+          location: macro_info.location,
+          name_location: macro_info.name_location,
+          doc: macro_info.doc,
+        )
+      end
+    end
+
+    private def method_with_origin(method : MethodInfo, origin : String?) : MethodInfo
+      MethodInfo.new(
+        name: method.name,
+        owner: method.owner,
+        args: method.args,
+        return_type: method.return_type,
+        class_method: method.class_method,
+        macro: method.macro,
+        doc: method.doc,
+        location: method.location,
+        name_location: method.name_location,
+        name_size: method.name_size,
+        free_vars: method.free_vars,
+        block_restriction: method.block_restriction,
+        double_splat: method.double_splat,
+        block_arg: method.block_arg,
+        visibility: method.visibility,
+        origin: origin,
+      )
+    end
+
+    protected def merge_required_files(ast : Crystal::ASTNode, base_dir : String, visited : Set(String))
+      requires = [] of String
+      finder = RequireCollector.new
+      ast.accept(finder)
+      finder.names.each do |name|
+        next unless name.starts_with?("./") || name.starts_with?("../")
+        pattern = File.expand_path(name, base_dir)
+        if pattern.ends_with?("/**")
+          requires.concat(Dir.glob(pattern[0...-3] + "/**/*.cr").sort)
+        elsif pattern.ends_with?("/*")
+          requires.concat(Dir.glob(pattern[0...-2] + "/*.cr").sort)
+        else
+          path = pattern.ends_with?(".cr") ? pattern : "#{pattern}.cr"
+          requires << path if File.file?(path)
+        end
+      end
+
+      requires.each do |path|
+        expanded = File.expand_path(path)
+        next if visited.includes?(expanded)
+        visited << expanded
+        begin
+          source = File.read(expanded)
+        rescue
+          next
+        end
+        child = Index.from_source(source, expanded, follow_requires: true, visited: visited)
+        next unless child
+        merged = Index.merge([self, child])
+        @types.clear
+        child.types.each { |name, type| @types[name] = type }
+        merged.types.each { |name, type| @types[name] = type }
+        @top_level_methods.clear
+        merged.top_level_methods.each { |method| @top_level_methods << method }
+      end
+    end
+
+    class RequireCollector < Crystal::Visitor
+      getter names = [] of String
+
+      def visit(node : Crystal::Require)
+        @names << node.string
+        false
+      end
+
+      def visit(node : Crystal::ASTNode)
+        true
+      end
+    end
+
+    private def current_visibility : String
+      @current_visibility || "public"
+    end
+
+    # Lightweight query surface used by MacroEngine during index-time
+    # expansion (mirrors the corresponding Query methods).
+    def find_type_info(name : String) : TypeInfo?
+      types[name]? || generic_candidate_type(name)
+    end
+
+    private def generic_candidate_type(name : String) : TypeInfo?
+      base = name.split('(').first
+      return unless base
+      candidate = types.keys.find { |key| key.starts_with?("#{base}(") }
+      candidate ? types[candidate]? : nil
+    end
+
+    def type_accepts?(actual : String, expected : String) : Bool
+      return true if actual == expected
+      visited = Set(String).new
+      queue = [actual]
+      until queue.empty?
+        current = queue.shift
+        next unless visited.add?(current)
+        info = types[current]? || generic_candidate_type(current)
+        next unless info
+        info.parent_types.each do |parent|
+          return true if parent == expected || parent.split('(').first == expected.split('(').first
+          queue << parent
+        end
+      end
+      false
+    end
+
+    def macros_named(name : String) : Array(MacroInfo)
+      @macros.select(&.name.==(name))
+    end
+
+    def current_source_path : String?
+      source_path
+    end
+
     protected def index_syntax_node(node : Crystal::ASTNode, namespace : String? = nil)
       case node
       when Crystal::Expressions
-        node.expressions.each { |expression| index_syntax_node(expression, namespace) }
+        pending = [] of Crystal::Annotation
+        node.expressions.each do |expression|
+          if expression.is_a?(Crystal::Annotation)
+            pending << expression
+            next
+          end
+          index_syntax_node(expression, namespace)
+          apply_annotations(pending, expression, namespace, nil) unless pending.empty?
+          pending.clear
+        end
       when Crystal::Assign
         # `COLORS = %w(...)` — a top-level word-list constant that macro
         # loops iterate (`{% for name in COLORS %}`).
         index_constant_word_list(node)
+        index_constant(node, namespace)
       when Crystal::VisibilityModifier
         if assign = node.exp.as?(Crystal::Assign)
           index_constant_word_list(assign)
+          index_constant(assign, namespace, visibility: "private")
         end
-        index_syntax_node(node.exp, namespace)
+        previous_visibility = @current_visibility
+        @current_visibility = "private"
+        begin
+          index_syntax_node(node.exp, namespace)
+        ensure
+          @current_visibility = previous_visibility
+        end
       when Crystal::ClassDef
-        type_name = qualify_type_name(generic_type_name(node.name, node.type_vars), namespace)
+        type_name = qualify_type_name(generic_type_name(node.name, node.type_vars, node.splat_index), namespace)
         type_info = (@types[type_name] ||= TypeInfo.new(type_name, node.struct? ? TypeKind::Struct : TypeKind::Class, node.doc, node.location, node.name_location))
+        type_info.visibility = current_visibility
+        type_info.origin ||= current_origin
+        superclass_for_hook : String? = nil
         if superclass = node.superclass
           superclass_name = superclass.to_s
+          superclass_for_hook = superclass_name
           type_info.parent_types << superclass_name unless type_info.parent_types.includes?(superclass_name)
         elsif node.struct?
           # A struct without a superclass implicitly extends Struct
@@ -195,45 +410,28 @@ module Crystalline::Lightweight
           type_info.parent_types << "Reference" unless type_info.parent_types.includes?("Reference")
         end
         index_syntax_type_body(type_info, node.body, type_name)
+        resolve_untyped_accessor_returns(type_info)
         # `new` is compiler-synthesized from `initialize`: synthesize a
         # class method so `Class.` completion and hovers offer it.
         index_new_method(type_info, type_name)
-      when Crystal::ModuleDef
-        type_name = qualify_type_name(generic_type_name(node.name, node.type_vars), namespace)
-        type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Module, node.doc, node.location, node.name_location))
-        index_syntax_type_body(type_info, node.body, type_name)
-      when Crystal::EnumDef
-        type_name = qualify_type_name(node.name.to_s, namespace)
-        type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Enum, node.doc, node.location, node.name_location))
-        # An enum without an explicit superclass implicitly extends Enum
-        # (and thus Value/Object): record it so `to_s`, `try`, ... resolve.
-        type_info.parent_types << "Enum" unless type_info.parent_types.includes?("Enum")
-        # Enum members are constants: record them as subtypes so
-        # `Enum::` completion offers the members. Crystal's `enum` macro
-        # also generates a `member?` predicate for every member (e.g.
-        # `DelimiterStart` -> `delimiter_start?`): synthesize them too,
-        # since macro-generated defs never appear in the source walk.
-        node.members.each do |member|
-          member_name = case member
-                        when Crystal::Arg
-                          member.name
-                        when Crystal::Path
-                          member.to_s
-                        when Crystal::Assign
-                          member.target.is_a?(Crystal::Path) ? member.target.to_s : nil
-                        end
-          next unless member_name
-          type_info.subtypes << member_name unless type_info.subtypes.includes?(member_name)
-
-          predicate = "#{member_name.underscore}?"
-          next if type_info.methods.any? { |m| m.name == predicate }
-          type_info.methods << MethodInfo.new(
-            name: predicate,
-            owner: type_name,
-            args: [] of ArgInfo,
-            return_type: "Bool",
-          )
+        if superclass_name = superclass_for_hook
+          expand_hook_for("inherited", superclass_name, type_info, type_name)
         end
+        expand_hook_for("finished", type_name, type_info, type_name)
+      when Crystal::ModuleDef
+        type_name = qualify_type_name(generic_type_name(node.name, node.type_vars, node.splat_index), namespace)
+        type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Module, node.doc, node.location, node.name_location))
+        type_info.visibility = current_visibility
+        type_info.origin ||= current_origin
+        index_syntax_type_body(type_info, node.body, type_name)
+        resolve_untyped_accessor_returns(type_info)
+        expand_hook_for("finished", type_name, type_info, type_name)
+      when Crystal::EnumDef
+        index_enum(node, namespace)
+      when Crystal::LibDef
+        index_lib_def(node, namespace)
+      when Crystal::MacroIf
+        index_macro_if_branches(node, namespace)
       when Crystal::AnnotationDef
         type_name = qualify_type_name(node.name.to_s, namespace)
         @types[type_name] ||= TypeInfo.new(type_name, TypeKind::Annotation, node.doc, node.location, node.name_location)
@@ -241,13 +439,40 @@ module Crystalline::Lightweight
         # An alias is a first-class type name: methods resolve through the
         # aliased type (its parent), so `Alias.` completes like the target.
         type_name = qualify_type_name(node.name.to_s, namespace)
-        type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Alias, node.doc, node.location, node.name_location))
+        name_location = node.name.location || node.name_location || node.location
+        type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Alias, node.doc, node.location, name_location))
         aliased_name = node.value.to_s
         type_info.parent_types << aliased_name unless type_info.parent_types.includes?(aliased_name)
       when Crystal::Def
         return if node.receiver
         @top_level_methods << method_info_for(node, owner: "::")
+      when Crystal::FunDef
+        fun_info = fun_method_info(node, "::")
+        @top_level_methods << MethodInfo.new(
+          name: fun_info.name,
+          owner: "::",
+          args: fun_info.args,
+          return_type: fun_info.return_type,
+          class_method: false,
+          macro: false,
+          doc: fun_info.doc,
+          location: fun_info.location,
+          name_location: fun_info.name_location,
+          name_size: fun_info.name_size,
+        )
       when Crystal::Macro
+        @macros << MacroInfo.new(
+          name: node.name,
+          owner: "::",
+          node: node,
+          namespace: namespace,
+          origin: current_origin,
+          visibility: current_visibility,
+          location: node.location,
+          name_location: node.name_location || node.location,
+          doc: node.doc,
+        )
+        @top_level_methods << method_info_for(node, owner: "::", is_macro: true)
         # `macro finished` bodies (the LSP shard's request classes)
         # expand at compile time into real classes under the current
         # namespace. The body is raw macro text (MacroLiterals):
@@ -256,9 +481,87 @@ module Crystalline::Lightweight
         # before the first compile.
         index_macro_body(node.body, namespace)
       when Crystal::Call
-        # A top-level `record Foo, ...` parses as a call.
+        # A top-level `record Foo, ...` or macro call parses as a call.
         index_record_call(node, namespace)
+        expand_top_level_macro_call(node, namespace)
       end
+    end
+
+    private def expand_top_level_macro_call(call : Crystal::Call, namespace : String?)
+      return if call.obj
+      return if call.name.in?("record", "delegate", "forward_missing_to")
+      candidates = @macros.select do |macro_info|
+        macro_info.name == call.name && (macro_info.owner == "::" || (namespace && macro_info.owner == namespace))
+      end
+      return if candidates.empty?
+      macro_info = MacroEngine.find_matching_macro(candidates, call)
+      return unless macro_info
+      guard_macro_expansion(macro_info, call, nil, namespace) do
+        code = MacroEngine.expand_macro(macro_info, call, self, namespace)
+        expanded = Crystal::Parser.new(code).parse
+        index_syntax_node(expanded, namespace)
+      end
+    end
+
+    private def expand_type_macro_call(call : Crystal::Call, type_info : TypeInfo, type_name : String)
+      return if call.obj
+      return if call.name.in?("record", "delegate", "forward_missing_to")
+      return if ACCESSOR_MACROS.includes?(call.name.to_s)
+      candidates = @macros.select do |macro_info|
+        macro_info.name == call.name && (macro_info.owner == "::" || macro_info.owner == type_name || ((ns = macro_info.namespace) ? type_name.starts_with?(ns + "::") : false))
+      end
+      return if candidates.empty?
+      macro_info = MacroEngine.find_matching_macro(candidates, call)
+      return unless macro_info
+      guard_macro_expansion(macro_info, call, type_info, type_name) do
+        code = MacroEngine.expand_macro(macro_info, call, self, type_name)
+        expanded = Crystal::Parser.new(code).parse
+        index_syntax_type_body(type_info, expanded, type_name)
+      end
+    end
+
+    private def guard_macro_expansion(macro_info : MacroInfo, call : Crystal::Call, type_info : TypeInfo?, type_name : String?, &)
+      key = "#{macro_info.name}@#{call.location.try(&.line_number)}:#{call.location.try(&.column_number)}:#{type_name}"
+      guard = (@macro_expansion_guard ||= Set(String).new)
+      return if guard.includes?(key)
+      guard << key
+      begin
+        yield
+      rescue Crystal::SyntaxException
+        # An expansion that cannot parse on its own is skipped.
+      ensure
+        guard.delete(key)
+      end
+    end
+
+    private def expand_hook_for(hook_name : String, source_owner : String, type_info : TypeInfo, type_name : String, method_node : Crystal::Def? = nil)
+      source_name = source_owner.split("::").last
+      candidates = @macros.select do |macro_info|
+        macro_info.name == hook_name &&
+          (macro_info.owner == source_owner || macro_info.owner.split("::").last == source_name ||
+            (!macro_info.namespace.nil? && macro_info.namespace.try(&.split("::").last) == source_name))
+      end
+      return if candidates.empty?
+      guard = (@macro_expansion_guard ||= Set(String).new)
+      candidates.each do |macro_info|
+        key = "hook:#{hook_name}:#{macro_info.location.try(&.line_number)}:#{type_name}:#{method_node.try(&.name)}"
+        next if guard.includes?(key)
+        guard << key
+        begin
+          code = MacroEngine.expand_hook(macro_info, self, type_name, method_node)
+          next if code.strip.empty?
+          expanded = Crystal::Parser.new(code).parse
+          index_syntax_type_body(type_info, expanded, type_name)
+        rescue Crystal::SyntaxException
+          # skip unparseable hook expansion
+        ensure
+          guard.delete(key)
+        end
+      end
+    end
+
+    private def expand_method_hooks(type_info : TypeInfo, type_name : String, method_node : Crystal::Def)
+      expand_hook_for("method_added", type_name, type_info, type_name, method_node)
     end
 
     protected def index_macro_body(node : Crystal::ASTNode, namespace : String?)
@@ -278,6 +581,223 @@ module Crystalline::Lightweight
     rescue Crystal::SyntaxException
       # Spliced interpolations (`{{ ... }}`) may not parse on their
       # own: skip macros that do not parse cleanly.
+    end
+
+    private def index_constant(node : Crystal::Assign, namespace : String?, *, visibility = "public")
+      target = node.target
+      return unless target.is_a?(Crystal::Path)
+      name = qualify_type_name(target.to_s, namespace)
+      value_type = syntax_value_type_name(node.value, namespace)
+      info = (@types[name] ||= TypeInfo.new(name, TypeKind::Constant, node.doc, node.location, target.location || node.location))
+      info.visibility = visibility == "public" ? current_visibility : visibility
+      info.origin ||= current_origin
+      if value_type && !value_type.empty? && !info.parent_types.includes?(value_type)
+        info.parent_types << value_type
+      end
+    end
+
+    # Top-level `{% if flag? ... %}` branches are raw macro text; parse and
+    # index each branch so platform-selected constants exist in the index.
+    protected def index_macro_if_branches(node : Crystal::MacroIf, namespace : String?)
+      [node.then, node.else].each do |branch|
+        next unless branch
+        if branch.is_a?(Crystal::MacroIf)
+          index_macro_if_branches(branch, namespace)
+          next
+        end
+        text = macro_branch_source(branch)
+        next unless text
+        begin
+          index_syntax_node(Crystal::Parser.new(text).parse, namespace)
+        rescue Crystal::SyntaxException
+          # Spliced interpolation: skip the branch.
+        end
+      end
+    end
+
+    private def macro_branch_source(branch : Crystal::ASTNode) : String?
+      text = String.build do |io|
+        case branch
+        when Crystal::Expressions
+          branch.expressions.each do |expression|
+            case expression
+            when Crystal::MacroLiteral    then io << expression.value
+            when Crystal::MacroExpression then io << expression.to_s
+            end
+          end
+        when Crystal::MacroLiteral
+          io << branch.value
+        end
+      end
+      text.strip.empty? ? nil : text
+    end
+
+    private def index_enum(node : Crystal::EnumDef, namespace : String?)
+      type_name = qualify_type_name(node.name.to_s, namespace)
+      type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Enum, node.doc, node.location, node.name.location || node.location))
+      type_info.visibility = current_visibility
+      type_info.origin ||= current_origin
+      type_info.parent_types << "Enum" unless type_info.parent_types.includes?("Enum")
+
+      base_type = node.base_type.try(&.to_s) || "Int32"
+      node.members.each do |member|
+        member_name = case member
+                      when Crystal::Arg
+                        member.name
+                      when Crystal::Path
+                        member.to_s
+                      when Crystal::Assign
+                        member.target.is_a?(Crystal::Path) ? member.target.to_s : nil
+                      end
+        next unless member_name
+        type_info.subtypes << member_name unless type_info.subtypes.includes?(member_name)
+
+        member_full = "#{type_name}::#{member_name}"
+        member_location = member.location
+        member_info = (@types[member_full] ||= TypeInfo.new(member_full, TypeKind::Constant, nil, member_location, member_location))
+        member_info.parent_types << type_name unless member_info.parent_types.includes?(type_name)
+
+        predicate = "#{member_name.underscore}?"
+        next if type_info.methods.any? { |m| m.name == predicate }
+        type_info.methods << MethodInfo.new(
+          name: predicate,
+          owner: type_name,
+          args: [] of ArgInfo,
+          return_type: "Bool",
+        )
+      end
+
+      unless type_info.methods.any? { |m| m.name == "value" && m.args.empty? }
+        type_info.methods << MethodInfo.new(name: "value", owner: type_name, args: [] of ArgInfo, return_type: base_type)
+      end
+      unless type_info.methods.any? { |m| m.name == "includes?" }
+        type_info.methods << MethodInfo.new(name: "includes?", owner: type_name, args: [ArgInfo.new("other", type_name)], return_type: "Bool")
+      end
+      unless type_info.methods.any? { |m| m.name == "|" }
+        type_info.methods << MethodInfo.new(name: "|", owner: type_name, args: [ArgInfo.new("other", type_name)], return_type: type_name)
+      end
+    end
+
+    private def index_lib_def(node : Crystal::LibDef, namespace : String?)
+      lib_name = qualify_type_name(node.name.to_s, namespace)
+      lib_info = (@types[lib_name] ||= TypeInfo.new(lib_name, TypeKind::Lib, node.doc, node.location, node.name_location))
+      body = node.body
+      expressions = case body
+                    when Crystal::Expressions then body.expressions
+                    else                           [body]
+                    end
+      expressions.each do |expression|
+        case expression
+        when Crystal::FunDef
+          lib_info.methods << fun_method_info(expression, lib_name)
+        when Crystal::ExternalVar
+          lib_info.methods << MethodInfo.new(
+            name: expression.name,
+            owner: lib_name,
+            args: [] of ArgInfo,
+            return_type: expression.type_spec.to_s,
+            class_method: true,
+            doc: expression.doc,
+            location: expression.location,
+            name_location: expression.location,
+            name_size: expression.name.size,
+          )
+        when Crystal::TypeDef
+          alias_name = "#{lib_name}::#{expression.name}"
+          alias_info = (@types[alias_name] ||= TypeInfo.new(alias_name, TypeKind::Alias, expression.doc, expression.location, expression.name_location || expression.location))
+          aliased_name = expression.type_spec.to_s
+          alias_info.parent_types << aliased_name unless alias_info.parent_types.includes?(aliased_name)
+        when Crystal::Alias
+          alias_name = "#{lib_name}::#{expression.name}"
+          alias_info = (@types[alias_name] ||= TypeInfo.new(alias_name, TypeKind::Alias, expression.doc, expression.location, expression.name.location || expression.location))
+          aliased_name = expression.value.to_s
+          alias_info.parent_types << aliased_name unless alias_info.parent_types.includes?(aliased_name)
+        when Crystal::CStructOrUnionDef
+          index_c_struct(expression, lib_name)
+        when Crystal::EnumDef
+          index_enum(expression, lib_name)
+        when Crystal::Assign
+          index_constant(expression, lib_name)
+        end
+      end
+    end
+
+    private def fun_method_info(node : Crystal::FunDef, lib_name : String)
+      args = node.args.map_with_index do |arg, _index|
+        ArgInfo.new(
+          name: arg.name.to_s,
+          restriction: arg.restriction.try(&.to_s),
+          external_name: arg.external_name,
+          has_default: !arg.default_value.nil?,
+        )
+      end
+      if node.varargs?
+        args << ArgInfo.new(name: "__varargs", restriction: nil, splat: true)
+      end
+      MethodInfo.new(
+        name: node.name,
+        owner: lib_name,
+        args: args,
+        return_type: node.return_type.try(&.to_s),
+        class_method: true,
+        doc: node.doc,
+        location: node.location,
+        name_location: node.name_location || node.location,
+        name_size: node.name.size,
+      )
+    end
+
+    private def index_c_struct(node : Crystal::CStructOrUnionDef, lib_name : String)
+      type_name = "#{lib_name}::#{node.name}"
+      type_info = (@types[type_name] ||= TypeInfo.new(type_name, TypeKind::Struct, node.doc, node.location, node.location))
+      type_info.parent_types << "Struct" unless type_info.parent_types.includes?("Struct")
+      body = node.body
+      expressions = case body
+                    when Crystal::Expressions then body.expressions
+                    else                           [body]
+                    end
+      expressions.each do |expression|
+        next unless expression.is_a?(Crystal::TypeDeclaration)
+        declared_type = expression.declared_type.try(&.to_s)
+        if dt = declared_type
+          resolved_name = "#{lib_name}::#{dt}"
+          if alias_info = @types[resolved_name]?
+            if alias_info.kind == TypeKind::Alias && (parent = alias_info.parent_types.first?)
+              declared_type = parent
+            end
+          end
+        end
+        vars = case var = expression.var
+               when Crystal::Var then [var.name]
+               when Crystal::Expressions
+                 var.expressions.compact_map { |exp| exp.as?(Crystal::Var).try(&.name) }
+               else
+                 [] of String
+               end
+        vars.each do |field_name|
+          next if type_info.methods.any? { |m| m.name == field_name && !m.class_method }
+          type_info.methods << MethodInfo.new(
+            name: field_name,
+            owner: type_name,
+            args: [] of ArgInfo,
+            return_type: declared_type,
+            class_method: false,
+            doc: nil,
+            location: expression.location,
+            name_location: expression.var.location,
+            name_size: field_name.size,
+          )
+        end
+      end
+      unless type_info.methods.any? { |m| m.name == "new" && m.class_method }
+        type_info.methods << MethodInfo.new(
+          name: "new",
+          owner: type_name,
+          args: [] of ArgInfo,
+          return_type: type_name,
+          class_method: true,
+        )
+      end
     end
 
     # Macro control-flow branches (`{% if ... %}` / `{% for ... %}`)
@@ -419,58 +939,32 @@ module Crystalline::Lightweight
     protected def index_syntax_type_body(type_info : TypeInfo, node : Crystal::ASTNode, type_name : String)
       case node
       when Crystal::Expressions
+        pending = [] of Crystal::Annotation
         node.expressions.each do |expression|
-          case expression
-          when Crystal::Def
-            type_info.methods << method_info_for(expression, owner: type_name, class_method: !expression.receiver.nil?)
-            index_ivar_assignments(expression.body, type_info)
-            index_shorthand_ivar_args(expression, type_info)
-          when Crystal::VisibilityModifier
-            # `private def` / `protected def` wrap the def in a VisibilityModifier.
-            if inner_def = expression.exp.as?(Crystal::Def)
-              type_info.methods << method_info_for(inner_def, owner: type_name, class_method: !inner_def.receiver.nil?)
-              index_ivar_assignments(inner_def.body, type_info)
-              index_shorthand_ivar_args(inner_def, type_info)
-            elsif assign = expression.exp.as?(Crystal::Assign)
-              index_constant_word_list(assign)
-            end
-          when Crystal::ClassDef, Crystal::ModuleDef, Crystal::EnumDef, Crystal::AnnotationDef
-            index_nested_type(expression, type_info, type_name)
-          when Crystal::Call
-            index_accessor_call(expression, type_info, type_name)
-            index_record_call(expression, type_name)
-            index_delegate_call(expression, type_info)
-          when Crystal::Alias
-            index_alias(expression, type_name)
-          when Crystal::Include, Crystal::Extend
-            index_include(expression, type_info)
-          when Crystal::Macro
-            # `macro finished` bodies (the LSP shard's request classes)
-            # expand into classes under this type's namespace: index
-            # them so `LSP::HoverRequest` and its accessors resolve.
-            index_macro_body(expression.body, type_name)
-          when Crystal::TypeDeclaration
-            index_ivar_declaration(expression, type_info)
-          when Crystal::Assign
-            index_ivar_assignment(expression, type_info)
-          when Crystal::MacroIf
-            # `{% if flag?(:preview_mt) %}` branches contain real code, but
-            # the parser captures the branch as raw MacroLiteral text (it
-            # cannot evaluate the condition): re-parse each side and index
-            # it as type-body code (class vars, ivars, defs).
-            index_macro_branch(expression.then, type_info, type_name)
-            expression.else.try { |e| index_macro_branch(e, type_info, type_name) }
-          when Crystal::MacroFor
-            index_macro_for(expression, type_info, type_name)
+          if expression.is_a?(Crystal::Annotation)
+            pending << expression
+            next
           end
+          index_type_body_expression(expression, type_info, type_name)
+          apply_annotations(pending, expression, type_name, type_info) unless pending.empty?
+          pending.clear
         end
       when Crystal::Def
         type_info.methods << method_info_for(node, owner: type_name, class_method: !node.receiver.nil?)
         index_ivar_assignments(node.body, type_info)
+        index_shorthand_ivar_args(node, type_info)
+        expand_method_hooks(type_info, type_name, node)
       when Crystal::VisibilityModifier
         if inner_def = node.exp.as?(Crystal::Def)
-          type_info.methods << method_info_for(inner_def, owner: type_name, class_method: !inner_def.receiver.nil?)
+          type_info.methods << method_with_visibility(method_info_for(inner_def, owner: type_name, class_method: !inner_def.receiver.nil?), "private")
           index_ivar_assignments(inner_def.body, type_info)
+          index_shorthand_ivar_args(inner_def, type_info)
+        elsif assign = node.exp.as?(Crystal::Assign)
+          index_constant(assign, type_name, visibility: "private")
+        elsif inner_enum = node.exp.as?(Crystal::EnumDef)
+          index_enum(inner_enum, type_name)
+        elsif inner_macro = node.exp.as?(Crystal::Macro)
+          register_type_macro(inner_macro, type_info, type_name, "private")
         end
       when Crystal::ClassDef, Crystal::ModuleDef, Crystal::EnumDef, Crystal::AnnotationDef
         # A body consisting of a single nested type is not wrapped in Expressions.
@@ -480,11 +974,13 @@ module Crystalline::Lightweight
         index_accessor_call(node, type_info, type_name)
         index_record_call(node, type_name)
         index_delegate_call(node, type_info)
+        expand_type_macro_call(node, type_info, type_name)
       when Crystal::Alias
         index_alias(node, type_name)
       when Crystal::Include, Crystal::Extend
-        index_include(node, type_info)
+        index_include(node, type_info, type_name)
       when Crystal::Macro
+        register_type_macro(node, type_info, type_name, current_visibility)
         # A body consisting of a single `macro finished` block.
         index_macro_body(node.body, type_name)
       when Crystal::MacroIf
@@ -498,6 +994,141 @@ module Crystalline::Lightweight
         index_ivar_declaration(node, type_info)
       when Crystal::Assign
         index_ivar_assignment(node, type_info)
+        if node.target.is_a?(Crystal::Path)
+          index_constant(node, type_name)
+        end
+      end
+    end
+
+    private def index_type_body_expression(expression : Crystal::ASTNode, type_info : TypeInfo, type_name : String)
+      case expression
+      when Crystal::Def
+        type_info.methods << method_info_for(expression, owner: type_name, class_method: !expression.receiver.nil?)
+        index_ivar_assignments(expression.body, type_info)
+        index_shorthand_ivar_args(expression, type_info)
+        expand_method_hooks(type_info, type_name, expression)
+      when Crystal::VisibilityModifier
+        if inner_def = expression.exp.as?(Crystal::Def)
+          type_info.methods << method_with_visibility(method_info_for(inner_def, owner: type_name, class_method: !inner_def.receiver.nil?), "private")
+          index_ivar_assignments(inner_def.body, type_info)
+          index_shorthand_ivar_args(inner_def, type_info)
+          expand_method_hooks(type_info, type_name, inner_def)
+        elsif assign = expression.exp.as?(Crystal::Assign)
+          index_constant_word_list(assign)
+          index_constant(assign, type_name, visibility: "private")
+        elsif inner_enum = expression.exp.as?(Crystal::EnumDef)
+          index_enum(inner_enum, type_name)
+        elsif inner_macro = expression.exp.as?(Crystal::Macro)
+          register_type_macro(inner_macro, type_info, type_name, "private")
+        end
+      when Crystal::ClassDef, Crystal::ModuleDef, Crystal::EnumDef, Crystal::AnnotationDef
+        index_nested_type(expression, type_info, type_name)
+      when Crystal::Call
+        index_accessor_call(expression, type_info, type_name)
+        index_record_call(expression, type_name)
+        index_delegate_call(expression, type_info)
+        expand_type_macro_call(expression, type_info, type_name)
+      when Crystal::Alias
+        index_alias(expression, type_name)
+      when Crystal::Include, Crystal::Extend
+        index_include(expression, type_info, type_name)
+      when Crystal::Macro
+        register_type_macro(expression, type_info, type_name, current_visibility)
+        index_macro_body(expression.body, type_name)
+      when Crystal::TypeDeclaration
+        index_ivar_declaration(expression, type_info)
+      when Crystal::Assign
+        index_ivar_assignment(expression, type_info)
+        if expression.target.is_a?(Crystal::Path)
+          index_constant(expression, type_name)
+        end
+      when Crystal::MacroIf
+        index_macro_branch(expression.then, type_info, type_name)
+        expression.else.try { |e| index_macro_branch(e, type_info, type_name) }
+      when Crystal::MacroFor
+        index_macro_for(expression, type_info, type_name)
+      end
+    end
+
+    private def register_type_macro(node : Crystal::Macro, type_info : TypeInfo, type_name : String, visibility : String)
+      macro_info = MacroInfo.new(
+        name: node.name,
+        owner: type_name,
+        node: node,
+        namespace: type_name,
+        origin: current_origin,
+        visibility: visibility,
+        location: node.location,
+        name_location: node.name_location || node.location,
+        doc: node.doc,
+      )
+      @macros << macro_info
+      type_info.methods << method_with_visibility(method_info_for(node, owner: type_name, is_macro: true), visibility)
+    end
+
+    private def apply_annotations(annotations : Array(Crystal::Annotation), target : Crystal::ASTNode, namespace : String?, type_info : TypeInfo?)
+      annotations.each do |anno|
+        info = annotation_info(anno)
+        case target
+        when Crystal::ClassDef, Crystal::ModuleDef, Crystal::EnumDef, Crystal::LibDef, Crystal::Alias, Crystal::AnnotationDef
+          target_name = target.responds_to?(:name) ? qualify_type_name(target.name.to_s, namespace) : nil
+          if target_name && (info_type = @types[target_name]?)
+            info_type.annotations[anno.path.to_s] = info
+          end
+        when Crystal::TypeDeclaration
+          info_type = type_info || (namespace ? @types[namespace]? : nil)
+          if info_type
+            if var = target.var
+              if var.is_a?(Crystal::InstanceVar) || var.is_a?(Crystal::ClassVar)
+                (info_type.ivar_annotations[var.name] ||= {} of String => AnnotationInfo)[anno.path.to_s] = info
+              end
+            end
+          end
+        when Crystal::Def
+          owner_info = type_info || (namespace ? @types[namespace]? : nil)
+          method_name = target.name.to_s
+          method_location = target.location
+          if owner_info
+            owner_info.methods.each_with_index do |method, index|
+              next unless method.name == method_name && method.location.try(&.line_number) == method_location.try(&.line_number)
+              if anno.path.to_s == "Deprecated"
+                message = info.args.first? || info.named["message"]?
+                if message && !message.empty?
+                  doc = method.doc
+                  new_doc = doc ? "#{doc}\n#{unquote_annotation_arg(message)}" : unquote_annotation_arg(message)
+                  owner_info.methods[index] = method_with_doc(method, new_doc)
+                end
+              end
+            end
+          else
+            @top_level_methods.each_with_index do |method, index|
+              next unless method.name == method_name && method.location.try(&.line_number) == method_location.try(&.line_number)
+              if anno.path.to_s == "Deprecated"
+                message = info.args.first? || info.named["message"]?
+                if message && !message.empty?
+                  doc = method.doc
+                  new_doc = doc ? "#{doc}\n#{unquote_annotation_arg(message)}" : unquote_annotation_arg(message)
+                  @top_level_methods[index] = method_with_doc(method, new_doc)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    private def annotation_info(anno : Crystal::Annotation) : AnnotationInfo
+      args = anno.args.map(&.to_s)
+      named = {} of String => String
+      anno.named_args.try &.each { |named_arg| named[named_arg.name] = named_arg.value.to_s }
+      AnnotationInfo.new(args: args, named: named)
+    end
+
+    private def unquote_annotation_arg(value : String) : String
+      if value.size >= 2 && value.starts_with?('"') && value.ends_with?('"')
+        value[1...-1]
+      else
+        value
       end
     end
 
@@ -529,34 +1160,71 @@ module Crystalline::Lightweight
     # Best-effort type name for a class-level ivar initializer (`Mutex.new` →
     # `Mutex`, `"str"` → `String`); the query resolves it against the merged
     # index afterwards.
-    private def syntax_value_type_name(node : Crystal::ASTNode) : String?
+    private def syntax_value_type_name(node : Crystal::ASTNode, namespace : String? = nil) : String?
       case node
       when Crystal::Call
-        node.obj.try { |obj| syntax_value_type_name(obj) }
+        if node.name == "new"
+          return node.obj.try(&.to_s)
+        end
+        node.obj.try { |obj| syntax_value_type_name(obj, namespace) }
       when Crystal::Path
-        node.to_s
+        raw = node.to_s
+        absolute = raw.starts_with?("::")
+        bare = raw.lchop("::")
+        if bare =~ /\A[A-Z][A-Z0-9_]*\z/ || (raw =~ /\A[A-Z][A-Z0-9_]*::[A-Z][A-Z0-9_]*\z/)
+          candidates = [] of String
+          if absolute
+            candidates << bare
+          else
+            if ns = namespace
+              parts = ns.split("::")
+              while parts.any?
+                candidates << (parts + bare.split("::")).join("::")
+                parts.pop
+              end
+            end
+            candidates << bare
+          end
+          candidates.each do |candidate|
+            if info = @types[candidate]?
+              if info.kind == TypeKind::Constant && (parent = info.parent_types.first?)
+                return parent
+              end
+            end
+          end
+        end
+        raw
       when Crystal::Generic
-        # `Hash(String, {Crystal::Type?, Crystal::Location?}).new`
         node.to_s
-      when Crystal::StringLiteral then "String"
-      when Crystal::BoolLiteral   then "Bool"
-      when Crystal::NumberLiteral then "Number"
-      when Crystal::NilLiteral    then "Nil"
+      when Crystal::StringLiteral, Crystal::StringInterpolation then "String"
+      when Crystal::BoolLiteral                                 then "Bool"
+      when Crystal::NumberLiteral                               then number_literal_type_name(node) || "Int32"
+      when Crystal::NilLiteral                                  then "Nil"
+      when Crystal::SymbolLiteral                               then "Symbol"
+      when Crystal::RegexLiteral                                then "Regex"
+      when Crystal::RangeLiteral
+        from_type = node.from.is_a?(Crystal::Nop) ? "Nil" : (syntax_value_type_name(node.from, namespace) || "Nil")
+        to_type = node.to.is_a?(Crystal::Nop) ? "Nil" : (syntax_value_type_name(node.to, namespace) || "Nil")
+        "Range(#{from_type}, #{to_type})"
+      when Crystal::Cast, Crystal::NilableCast
+        node.to.to_s
       when Crystal::ArrayLiteral
-        # `@array = [] of Item(V)` — the `of` clause names the element
-        # type so delegated/typed receivers resolve (`Array(Item(V))`).
-        node.of.try { |of| "Array(#{of})" } || "Array"
+        container = node.name.try(&.to_s)
+        if of = node.of
+          return "Set(#{of})" if container == "Set"
+          return "Array(#{of})"
+        end
+        container == "Set" ? "Set" : "Array"
       when Crystal::HashLiteral
         if entry = node.of
           "Hash(#{entry.key}, #{entry.value})"
         else
           "Hash"
         end
-      when Crystal::TupleLiteral      then "Tuple"
+      when Crystal::TupleLiteral
+        parts = node.elements.compact_map { |element| syntax_value_type_name(element, namespace) }
+        parts.empty? ? "Tuple" : "Tuple(#{parts.join(", ")})"
       when Crystal::NamedTupleLiteral then "NamedTuple"
-      when Crystal::RangeLiteral      then "Range"
-      when Crystal::RegexLiteral      then "Regex"
-      when Crystal::SymbolLiteral     then "Symbol"
       end
     end
 
@@ -598,7 +1266,7 @@ module Crystalline::Lightweight
     # index it like a top-level alias so receivers of the alias resolve.
     private def index_alias(node : Crystal::Alias, type_name : String)
       alias_name = qualify_type_name(node.name.to_s, type_name)
-      alias_info = (@types[alias_name] ||= TypeInfo.new(alias_name, TypeKind::Alias, node.doc, node.location, node.name_location))
+      alias_info = (@types[alias_name] ||= TypeInfo.new(alias_name, TypeKind::Alias, node.doc, node.location, node.name.location || node.location))
       aliased_name = node.value.to_s
       alias_info.parent_types << aliased_name unless alias_info.parent_types.includes?(aliased_name)
     end
@@ -606,9 +1274,11 @@ module Crystalline::Lightweight
     # `include Foo` / `extend Foo` make the module's methods available on
     # the type: record it as a parent so methods_for walks into it
     # (e.g. `process_result` from `Crystal::TypedDefProcessor`).
-    private def index_include(node : Crystal::Include | Crystal::Extend, type_info : TypeInfo)
+    private def index_include(node : Crystal::Include | Crystal::Extend, type_info : TypeInfo, type_name : String)
       name = node.name.to_s
       type_info.parent_types << name unless type_info.parent_types.includes?(name)
+      hook = node.is_a?(Crystal::Extend) ? "extended" : "included"
+      expand_hook_for(hook, name, type_info, type_name)
     end
 
     # `new` is compiler-synthesized from `initialize`: synthesize a class
@@ -616,16 +1286,30 @@ module Crystalline::Lightweight
     # the class's own `initialize` when present, otherwise `new` is bare.
     private def index_new_method(type_info : TypeInfo, type_name : String)
       return if type_info.methods.any? { |m| m.class_method && m.name == "new" }
-      initialize_method = type_info.methods.find { |m| !m.class_method && m.name == "initialize" }
-      type_info.methods << MethodInfo.new(
-        name: "new",
-        owner: type_name,
-        args: initialize_method.try(&.args) || [] of ArgInfo,
-        return_type: type_name,
-        class_method: true,
-        doc: nil,
-        location: initialize_method.try(&.location),
-      )
+      initializers = type_info.methods.select { |m| !m.class_method && m.name == "initialize" }
+      if initializers.empty?
+        type_info.methods << MethodInfo.new(
+          name: "new",
+          owner: type_name,
+          args: [] of ArgInfo,
+          return_type: type_name,
+          class_method: true,
+        )
+        return
+      end
+      initializers.each do |initialize_method|
+        type_info.methods << MethodInfo.new(
+          name: "new",
+          owner: type_name,
+          args: initialize_method.args,
+          return_type: type_name,
+          class_method: true,
+          doc: initialize_method.doc,
+          location: initialize_method.location,
+          name_location: initialize_method.name_location,
+          name_size: initialize_method.name_size,
+        )
+      end
     end
 
     # A `delegate` macro-expanded def is a passthrough
@@ -811,11 +1495,14 @@ module Crystalline::Lightweight
     # restriction) still get a return type.
     private def index_shorthand_ivar_args(definition : Crystal::Def, type_info : TypeInfo)
       body = definition.body
-      return unless body.is_a?(Crystal::Expressions)
+      expressions = case body
+                    when Crystal::Expressions then body.expressions
+                    else                           [body]
+                    end
       definition.args.each do |arg|
         next if arg.name.empty?
         next unless restriction = arg.restriction
-        paired = body.expressions.any? do |expression|
+        paired = expressions.any? do |expression|
           expression.is_a?(Crystal::Assign) &&
             expression.target.is_a?(Crystal::InstanceVar) &&
             expression.value.is_a?(Crystal::Var) &&
@@ -897,9 +1584,12 @@ module Crystalline::Lightweight
 
     # `class Set(T)` parses with the type vars detached from the name: rebuild
     # the generic form (`Set(T)`) so source generics match compiled keys.
-    protected def generic_type_name(name : Crystal::Path, type_vars : Array(String)?)
+    protected def generic_type_name(name : Crystal::Path, type_vars : Array(String)?, splat_index : Int32? = nil)
       return name.to_s unless type_vars && type_vars.any?
-      "#{name}(#{type_vars.join(", ")})"
+      rendered = type_vars.map_with_index do |var, index|
+        splat_index == index && !var.starts_with?('*') ? "*#{var}" : var
+      end
+      "#{name}(#{rendered.join(", ")})"
     end
 
     protected def index_type(type : Crystal::NamedType)
@@ -980,6 +1670,120 @@ module Crystalline::Lightweight
       end
     end
 
+    private def method_with_visibility(method : MethodInfo, visibility : String) : MethodInfo
+      MethodInfo.new(
+        name: method.name,
+        owner: method.owner,
+        args: method.args,
+        return_type: method.return_type,
+        class_method: method.class_method,
+        macro: method.macro,
+        doc: method.doc,
+        location: method.location,
+        name_location: method.name_location,
+        name_size: method.name_size,
+        free_vars: method.free_vars,
+        block_restriction: method.block_restriction,
+        double_splat: method.double_splat,
+        block_arg: method.block_arg,
+        visibility: visibility,
+        origin: method.origin,
+      )
+    end
+
+    protected def resolve_documentation_directives
+      @types.each_value do |type|
+        previous_doc : String? = nil
+        type.methods.each_with_index do |method, index|
+          doc = method.doc
+          next unless doc
+          stripped = doc.strip
+          case stripped
+          when ":nodoc:"
+            type.methods[index] = method_with_doc(method, nil)
+          when ":ditto:"
+            type.methods[index] = method_with_doc(method, previous_doc)
+          when ":inherit:"
+            inherited = inherited_documentation(type, method)
+            type.methods[index] = method_with_doc(method, inherited)
+          else
+            previous_doc = doc
+          end
+        end
+      end
+    end
+
+    private def inherited_documentation(type : TypeInfo, method : MethodInfo) : String?
+      visited = Set(String).new
+      parents = type.parent_types.dup
+      until parents.empty?
+        parent = parents.shift
+        next if !visited.add?(parent)
+        if parent_info = @types[parent]?
+          if inherited = parent_info.methods.find { |candidate| candidate.name == method.name && candidate.class_method == method.class_method }
+            doc = inherited.doc
+            return nil if doc.nil? || doc.strip == ":nodoc:"
+            return nil if doc.strip == ":inherit:"
+            parents.concat(parent_info.parent_types)
+            return doc unless doc.strip == ":ditto:"
+          end
+          parents.concat(parent_info.parent_types)
+        end
+      end
+      nil
+    end
+
+    private def resolve_untyped_accessor_returns(type_info : TypeInfo)
+      type_info.methods.each_with_index do |method, index|
+        next if method.return_type
+        next unless method.args.empty?
+        base_name = method.name.rchop('?').rchop('!')
+        ivar_key = method.class_method ? "@@#{base_name}" : "@#{base_name}"
+        types = (method.class_method ? type_info.class_vars[ivar_key]? : type_info.ivars[ivar_key]?) ||
+                type_info.ivars[ivar_key]? || type_info.class_vars[ivar_key]?
+        next unless types && !types.empty?
+        type_info.methods[index] = MethodInfo.new(
+          name: method.name,
+          owner: method.owner,
+          args: method.args,
+          return_type: types.first,
+          class_method: method.class_method,
+          macro: method.macro,
+          doc: method.doc,
+          location: method.location,
+          name_location: method.name_location,
+          name_size: method.name_size,
+          free_vars: method.free_vars,
+          block_restriction: method.block_restriction,
+          double_splat: method.double_splat,
+          block_arg: method.block_arg,
+          visibility: method.visibility,
+          origin: method.origin,
+        )
+      end
+    end
+
+    private def method_with_doc(method : MethodInfo, doc : String?) : MethodInfo
+      MethodInfo.new(
+        name: method.name,
+        owner: method.owner,
+        args: method.args,
+        return_type: method.return_type,
+        class_method: method.class_method,
+        macro: method.macro,
+        doc: doc,
+        location: method.location,
+        name_location: method.name_location,
+        name_size: method.name_size,
+        free_vars: method.free_vars,
+        block_restriction: method.block_restriction,
+        double_splat: method.double_splat,
+        block_arg: method.block_arg,
+        visibility: method.visibility,
+        origin: method.origin,
+      )
+    end
+
     protected def method_info_for(definition : Crystal::Def | Crystal::Macro, *, owner : String, class_method = false, is_macro = false)
       splat_index = definition.responds_to?(:splat_index) ? definition.splat_index : nil
       args = definition.args.map_with_index do |arg, index|
@@ -987,6 +1791,8 @@ module Crystalline::Lightweight
           name: arg.name.to_s,
           restriction: arg.restriction.try(&.to_s),
           splat: splat_index == index,
+          external_name: arg.external_name,
+          has_default: !arg.default_value.nil?,
         )
       end
 
@@ -1000,6 +1806,15 @@ module Crystalline::Lightweight
         # so callers resolve before any compile. Bare names are resolved
         # against the merged index by the query afterwards.
         return_type = syntax_return_type_name(definition.body, ivars_for(owner), owner)
+        if return_type.nil?
+          body = definition.body
+          last = body.is_a?(Crystal::Expressions) ? body.expressions.last? : body
+          if last.is_a?(Crystal::Var)
+            if arg = definition.args.find(&.name.==(last.name))
+              return_type = arg.restriction.try(&.to_s)
+            end
+          end
+        end
       end
 
       free_vars = definition.responds_to?(:free_vars) ? (definition.free_vars || [] of String).map(&.to_s) : [] of String
@@ -1020,12 +1835,19 @@ module Crystalline::Lightweight
         block_restriction: block_restriction,
         double_splat: double_splat,
         block_arg: block_arg,
+        visibility: @current_visibility == "private" ? "private" : "public",
+        origin: current_origin,
       )
     end
 
     # `**kwargs` / `&block` arguments, which live outside `Def#args`.
     private def arg_info_for(arg : Crystal::Arg) : ArgInfo
-      ArgInfo.new(name: arg.name.to_s, restriction: arg.restriction.try(&.to_s))
+      ArgInfo.new(
+        name: arg.name.to_s,
+        restriction: arg.restriction.try(&.to_s),
+        external_name: arg.external_name,
+        has_default: !arg.default_value.nil?,
+      )
     end
 
     private def ivars_for(type_name : String) : Hash(String, Array(String))
@@ -1092,6 +1914,8 @@ module Crystalline::Lightweight
         end
       when Crystal::InstanceVar
         ivars[node.name]?.try(&.first?)
+      when Crystal::Path
+        syntax_value_type_name(node, owner)
       when Crystal::Call
         syntax_call_return_type_name(node, ivars, owner)
       else
@@ -1148,27 +1972,20 @@ module Crystalline::Lightweight
     end
 
     private def number_literal_type_name(node : Crystal::NumberLiteral) : String?
-      literal = node.to_s
-      if literal.includes?('.') || literal.includes?('e') || literal.includes?('f')
-        literal.ends_with?("f32") ? "Float32" : "Float64"
-      elsif literal.ends_with?("u8")
-        "UInt8"
-      elsif literal.ends_with?("u16")
-        "UInt16"
-      elsif literal.ends_with?("u32")
-        "UInt32"
-      elsif literal.ends_with?("u64")
-        "UInt64"
-      elsif literal.ends_with?("i8")
-        "Int8"
-      elsif literal.ends_with?("i16")
-        "Int16"
-      elsif literal.ends_with?("i32")
-        "Int32"
-      elsif literal.ends_with?("i64")
-        "Int64"
-      else
-        "Int32"
+      case node.kind
+      when .i8?   then "Int8"
+      when .i16?  then "Int16"
+      when .i32?  then "Int32"
+      when .i64?  then "Int64"
+      when .i128? then "Int128"
+      when .u8?   then "UInt8"
+      when .u16?  then "UInt16"
+      when .u32?  then "UInt32"
+      when .u64?  then "UInt64"
+      when .u128? then "UInt128"
+      when .f32?  then "Float32"
+      when .f64?  then "Float64"
+      else             "Int32"
       end
     end
 
