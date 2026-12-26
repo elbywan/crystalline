@@ -1,15 +1,15 @@
-FROM crystallang/crystal:1.20.2-alpine
+FROM crystallang/crystal:1.22.3-alpine
 
 WORKDIR /app
 
 # Add llvm deps.
 RUN apk add --update --no-cache --force-overwrite \
-      llvm20-dev llvm20-static g++ libxml2-static zstd-static make
+      llvm22-dev llvm22-static g++ libxml2-static zstd-static make
 
 # Build crystalline.
 COPY . /app/
 
-RUN git clone -b 1.20.2 --depth=1 https://github.com/crystal-lang/crystal \
+RUN git clone -b 1.22.3 --depth=1 https://github.com/crystal-lang/crystal \
       && make -C crystal llvm_ext \
       && CRYSTAL_PATH=crystal/src:lib shards build crystalline \
       --no-debug --progress --stats --production --static --release \
