@@ -47,6 +47,7 @@ module Crystalline
       initialize_from_crystal_env.each do |k, v|
         ENV[k] = v
       end
+      LLVMConfig.ensure_configured
     end
 
     private def self.initialize_from_crystal_env
